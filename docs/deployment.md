@@ -216,6 +216,66 @@ simulated, so nothing needs them).
 
 ---
 
+## 4c. Moving CORA to another computer
+
+Three routes, easiest first. None of them needs the original machine afterwards.
+
+**1. Docker — nothing to install but Docker Desktop**
+
+```bash
+git clone https://github.com/trevor317/2cora
+cd 2cora
+cp .env.example .env          # set DB_PASS and DB_ROOT_PASS
+docker compose up --build
+```
+
+Then create your administrator and open <http://localhost:8080/login.php>:
+
+```bash
+docker compose exec app php scripts/create_super_admin.php you@company.com 'a-strong-password'
+```
+
+**2. XAMPP / WAMP — the setup you already know**
+
+1. Install XAMPP (PHP 8.1 or newer), start Apache and MySQL.
+2. Copy the project into the `htdocs` folder, e.g. `C:/xampp/htdocs/CORA`.
+3. phpMyAdmin → create a database (`cora_db` by default) → import
+   `cora_schema_mysql.sql`.
+4. Copy `config/database.local.example.php` to `config/database.local.php` and
+   fill it in — or change nothing if you are using XAMPP's default `root` with
+   no password.
+5. From the command line: `php scripts/create_super_admin.php you@company.com 'a-strong-password'`
+6. Open <http://localhost/CORA/public/login.php>.
+
+**3. Codespace — nothing installed at all**
+
+See §4a: Code → Codespaces → Create codespace. Works from any machine with a
+browser, including one you do not own.
+
+### Carrying the data across
+
+The repository holds code, never your database. On the old machine:
+
+```bash
+DB_PASS='…' ./scripts/backup_db.sh          # writes storage/backups/cora-<date>.sql.gz
+```
+
+Copy that file to the new machine, then:
+
+```bash
+DB_PASS='…' DB_NAME=cora_db ./scripts/restore_db.sh storage/backups/cora-20261129-020000.sql.gz
+```
+
+`restore_db.sh` refuses to run against a database that already has customers
+unless you pass `--force`, because a restore replaces the tables. It ends by
+reporting how many customers and users came back, so you can see the move worked
+before anyone signs in.
+
+**The one thing that does not travel by itself:** `config/database.local.php`.
+It is gitignored on purpose — recreate it on the new machine.
+
+---
+
 ## 5. Backups and scheduled jobs
 
 Two things run on a timer in production.
