@@ -20,13 +20,16 @@
     RewriteRule \.(sql|md|log|phar|docx|sh)$ - [F,L,NC]
     RewriteRule (^|/)\. - [F,L]
 
-    # Anything already inside public/ is handled normally.
-    RewriteCond %{REQUEST_URI} ^/public/
-    RewriteRule ^ - [L]
+    # Anything already inside public/ is handled normally. The test is on the
+    # path containing /public/ rather than on a leading one, so this also works
+    # when the app sits in a subfolder (/htdocs/cora/).
+    # A request for the folder itself becomes the sign-in page.
+    RewriteRule ^$ public/login.php [L]
 
-    # Everything else is served from public/ — the PHP files keep their real
-    # location, so their ../includes/... require paths stay correct.
+    RewriteCond %{REQUEST_URI} !/public/
     RewriteRule ^(.*)$ public/$1 [L]
+
+
 </IfModule>
 
 <IfModule !mod_rewrite.c>
@@ -37,5 +40,5 @@
     </FilesMatch>
 </IfModule>
 
-DirectoryIndex public/login.php
+DirectoryIndex login.php
 Options -Indexes

@@ -11,3 +11,7 @@ composer.phar
 
 # per-host database credentials
 config/database.local.php
+
+# generated upload artefacts
+deploy/cora-infinityfree.zip
+deploy/_stage/
