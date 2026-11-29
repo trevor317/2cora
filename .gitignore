@@ -8,3 +8,6 @@ composer.phar
 .env
 .env.*
 !.env.example
+
+# per-host database credentials
+config/database.local.php

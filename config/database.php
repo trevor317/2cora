@@ -15,6 +15,31 @@ $config = [
     'charset'  => 'utf8mb4',
 ];
 
+/*
+ * Shared hosts (InfinityFree, HelioHost, cPanel) give you no way to set
+ * environment variables, so the connection details have to live in a file.
+ * Copy config/database.local.example.php to config/database.local.php and fill
+ * it in — that file is gitignored, so credentials never reach the repository
+ * and never have to be typed into code that is tracked.
+ *
+ * The environment always wins, so the container and any host with real env
+ * vars keep working untouched.
+ */
+$localConfigFile = __DIR__ . '/database.local.php';
+if (is_file($localConfigFile)) {
+    $localConfig = require $localConfigFile;
+    if (is_array($localConfig)) {
+        foreach ($localConfig as $key => $value) {
+            if (getenv('DB_' . strtoupper($key)) !== false) {
+                continue; // an environment variable is the stronger signal
+            }
+            if (is_string($value) && $value !== '') {
+                $config[$key] = $value;
+            }
+        }
+    }
+}
+
 /**
  * Get PDO connection with error mode set to exceptions
  */

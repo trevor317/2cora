@@ -126,6 +126,62 @@ This is closest to the XAMPP setup you develop on.
 
 ---
 
+## 4b. Hosting it for free
+
+Free PHP hosting still exists; what does not exist is free hosting that behaves
+like production. Use it for a pilot, a demo or a coursework submission with test
+data — not for a live book of client loans, because there are no backups you
+control and accounts are suspended for using too many resources.
+
+| Route | Cost | Catch |
+|---|---|---|
+| **Cloudflare quick tunnel** from your own PC | free, no signup | The URL dies when the laptop sleeps |
+| **InfinityFree** | free, no card | Subdomain only, no cron, ~10 MB PHP upload limit |
+| **HelioHost** | free, no card | Unlimited databases and cron, smaller disk, occasional signup queue |
+| **Oracle Cloud Always Free** | free forever, card for identity check (not charged) | Real VM — you install PHP/MySQL and keep it patched |
+
+### Fastest zero-cost demo: a tunnel
+
+```bash
+npx cloudflared tunnel --url http://localhost:80
+```
+
+Open the printed `https://…trycloudflare.com/CORA/public/login.php`. Real app,
+real database, HTTPS, no account. It only lives while your machine is on.
+
+### InfinityFree / HelioHost (no card)
+
+Neither panel lets you point the document root at `public/`, so the project goes
+in `htdocs/` whole and a rewrite serves everything out of `public/`:
+
+1. Sign up, create the account, and note the FTP details and the subdomain.
+2. Create a **MySQL database** in the control panel. The host gives you a name
+   like `if0_12345678_cora_db` with its own user and password.
+3. Upload the project into `htdocs/` (FTP or the file manager).
+4. Copy `deploy/flat-root.htaccess` to `htdocs/.htaccess`. It forwards every
+   request into `public/` and refuses `config/`, `includes/`, `models/`,
+   `scripts/` and `*.sql`.
+5. Copy `config/database.local.example.php` to `config/database.local.php` and
+   put the database details in it. This file is gitignored; the environment
+   variables used by the container stay untouched.
+6. Import `cora_schema_mysql.sql` through phpMyAdmin.
+7. Create the first administrator over the host's terminal, if it has one:
+
+   ```bash
+   php scripts/create_super_admin.php you@company.com 'a-strong-password'
+   ```
+
+   If there is no shell, run it locally against the hosted database by pointing
+   `DB_*` at the host, then delete nothing else.
+8. Open `https://<subdomain>/login.php`.
+
+Caveats specific to these hosts: no cron on InfinityFree (so no nightly rescore
+or backup — export the database by hand), a PHP upload limit around 10 MB (split
+large CSV imports), and outbound connections restricted (the SMS gateway is
+simulated, so nothing needs them).
+
+---
+
 ## 5. Backups and scheduled jobs
 
 Two things run on a timer in production.
