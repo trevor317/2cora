@@ -21,6 +21,28 @@ by a rule.
 
 ---
 
+## Choosing a host
+
+| Option | Rough cost | Effort | Choose it when |
+|---|---|---|---|
+| **cPanel shared hosting** (HostPinnacle, Truehost, Hostinger) | $3–8/mo | lowest: upload, import the schema, set five env vars | You want it live this week and nobody is on call to patch a server |
+| **Small VPS + this Dockerfile** (DigitalOcean, Hetzner, Contabo) | $5–12/mo | medium: you own updates, TLS, backups | You need staging + production, a cron schedule, and full control |
+| **Railway / Render** | $5–20/mo | low: `git push` | A pilot or demo, or a managed database you do not want to run |
+| **Vercel / Netlify / GitHub Pages** | — | — | Never. No PHP runtime, no MySQL |
+
+**Recommendation for CORA:** start on **cPanel shared hosting from an East African
+provider** if the team has no one to maintain a server. It gives PHP 8, MySQL,
+cron and free TLS, it is the closest thing to the XAMPP setup you develop on, and
+it keeps latency low for Ugandan users. Move to the **VPS + Docker** setup when
+you need a staging copy or automated deploys — the container in this repo is
+ready for it.
+
+Whichever you choose, the app itself needs no code changes: `config/database.php`
+reads `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER` and `DB_PASS` from the
+environment.
+
+---
+
 ## 1. Run it locally with Docker
 
 ```bash
@@ -104,7 +126,34 @@ This is closest to the XAMPP setup you develop on.
 
 ---
 
-## 5. Before real client data goes in
+## 5. Backups and scheduled jobs
+
+Two things run on a timer in production.
+
+**Nightly database backup** — `scripts/backup_db.sh` uses the same `DB_*`
+variables, gzips the dump, checks that it actually contains the tables, and
+prunes anything older than 14 days:
+
+```cron
+15 2 * * * cd /var/www/cora && ./scripts/backup_db.sh >> /var/log/cora-backup.log 2>&1
+```
+
+On cPanel, paste the same line into **Cron Jobs** (adjust the path). Copy the
+dumps off the host — a backup on the same disk as the database is not a backup.
+
+**Daily risk rescore** — `scripts/rescore_daily.php` refreshes every open
+account's score so the ranked list is not stale:
+
+```cron
+30 2 * * * cd /var/www/cora && php scripts/rescore_daily.php >> /var/log/cora-rescore.log 2>&1
+```
+
+Test a restore before you rely on either: download a dump, import it into a
+scratch database, and confirm the row counts look right.
+
+---
+
+## 6. Before real client data goes in
 
 - [ ] Change every default database credential; never run with `root`/empty.
 - [ ] Delete the seeded demo accounts (`admin@cora.local`, `supervisor@cora.local`,

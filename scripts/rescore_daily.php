@@ -13,7 +13,8 @@ require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../includes/risk_events.php';
 
 $pdo = getDbConnection($config);
-$pdo->exec('USE cora_db');
+// No hardcoded database name: the DSN already selects DB_NAME, so this script
+// works against whatever database the host gives us.
 
 $orgs = $pdo->query("SELECT Organization_ID FROM organization")->fetchAll();
 
