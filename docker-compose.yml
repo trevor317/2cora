@@ -1,0 +1,44 @@
+# Local/self-hosted stack: Apache + PHP 8.2, MariaDB, and the app.
+#   cp .env.example .env      # then edit the passwords
+#   docker compose up --build
+#   open http://localhost:8080/login.php
+#   docker compose exec app php scripts/create_super_admin.php you@company.com 'a-strong-password'
+services:
+  db:
+    image: mariadb:10.11
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:-cora_db}
+      MARIADB_USER: ${DB_USER:-cora}
+      MARIADB_PASSWORD: ${DB_PASS:?Set DB_PASS in .env}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASS:?Set DB_ROOT_PASS in .env}
+    volumes:
+      - cora_db:/var/lib/mysql
+      # Imported only on first boot, when the volume is empty.
+      - ./cora_schema_mysql.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_NAME: ${DB_NAME:-cora_db}
+      DB_USER: ${DB_USER:-cora}
+      DB_PASS: ${DB_PASS:?Set DB_PASS in .env}
+    ports:
+      - "${APP_PORT:-8080}:80"
+    restart: unless-stopped
+
+volumes:
+  cora_db:

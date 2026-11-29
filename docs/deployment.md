@@ -1,0 +1,123 @@
+# Deploying CORA
+
+CORA is a PHP 8 application with a MySQL/MariaDB database. It is **not** a
+static site and **not** a Node application, which rules out Vercel, Netlify and
+GitHub Pages: those hosts have no PHP runtime and no database. The React bundle
+in `public/assets/glassy/` is prebuilt static asset *for* the PHP pages; it does
+not make the app deployable on a static host.
+
+What the app needs:
+
+| Requirement | Why |
+|---|---|
+| PHP 8.1+ with `pdo_mysql` and `mbstring` | Database access; name and CSV handling |
+| MySQL 8.0+ or MariaDB 10.4+ | The schema uses `CHECK` constraints and generated defaults |
+| Document root pointing at `public/` | Everything else is code and configuration and must not be served |
+| HTTPS | Passwords and client financial data travel over it |
+
+The container in this repo is `php:8.2-apache` with the document root moved to
+`public/`, so the code above it is outside the web root rather than just denied
+by a rule.
+
+---
+
+## 1. Run it locally with Docker
+
+```bash
+cp .env.example .env          # then change DB_PASS and DB_ROOT_PASS
+docker compose up --build     # first run imports cora_schema_mysql.sql
+```
+
+Open <http://localhost:8080/login.php>.
+
+A fresh database has **no users** — the schema is structure only — so create the
+first platform administrator:
+
+```bash
+docker compose exec app php scripts/create_super_admin.php \
+    you@company.com 'a-strong-password' 'Your Name' 'Your Company'
+```
+
+That account is created with `Must_Change_Password = 1`: the password you type
+is only a first key and is replaced the first time you sign in. From the
+platform overview you then create companies, each with its own company admin.
+
+To rebuild after pulling changes: `docker compose up --build -d`.
+The database lives in the `cora_db` volume, so rebuilding the app keeps the data.
+
+---
+
+## 2. Railway (closest to one-click for MySQL)
+
+1. **New Project → Deploy from GitHub repo**, pick the repository. Railway finds
+   the `Dockerfile`.
+2. **New → Database → MySQL** (or MariaDB) in the same project.
+3. On the app service, **Variables**, add:
+
+   | Variable | Value |
+   |---|---|
+   | `DB_HOST` | the MySQL host from the database service |
+   | `DB_PORT` | its port |
+   | `DB_NAME` | database name |
+   | `DB_USER` / `DB_PASS` | its user and password |
+
+   Railway's database variables (`MYSQLHOST`, `MYSQLUSER`, …) can be referenced
+   directly, e.g. `DB_HOST = ${{MySQL.MYSQLHOST}}`.
+4. **Settings → Networking → Public Networking**, target port **80** (the Apache
+   container listens there, not on `$PORT`).
+5. Import the schema once, against the managed database:
+
+   ```bash
+   mysql -h <host> -P <port> -u <user> -p <db> < cora_schema_mysql.sql
+   ```
+
+   …or `docker compose exec` equivalent, then run the bootstrap script with the
+   production environment variables in place.
+6. Enable **HTTPS** (automatic on Railway) and uncomment
+   `session.cookie_secure = 1` in `docker/php.ini`.
+
+## 3. Render, Fly.io, or any Docker host
+
+The image is a plain container on port **80**, so anything that runs Docker
+works. Two notes:
+
+- **Render has no managed MySQL** — use an external one (Aiven, PlanetScale,
+  or a Railway database) and pass `DB_*` variables to the web service.
+- Expose port **80**, not `$PORT`; this image does not read a `PORT` variable.
+  If your platform insists on one, override Apache's listen port in
+  `docker/apache-vhost.conf` and in `ports.conf`.
+
+## 4. Shared hosting / cPanel (no Docker)
+
+This is closest to the XAMPP setup you develop on.
+
+1. Upload the project **above** the web root where possible; if you must upload
+   it inside `public_html`, the project-root `.htaccess` denies `config/`,
+   `includes/`, `models/`, `.sql` files and dotfiles — keep it.
+2. Better: set the domain's document root to the `public/` folder.
+3. Create a MySQL database and user in cPanel, then import
+   `cora_schema_mysql.sql` through phpMyAdmin.
+4. Set the `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` environment
+   variables, or edit the defaults in `config/database.php`.
+5. Run `php scripts/create_super_admin.php …` from SSH, or import a user row by
+   hand with a `password_hash()`-generated value.
+
+---
+
+## 5. Before real client data goes in
+
+- [ ] Change every default database credential; never run with `root`/empty.
+- [ ] Delete the seeded demo accounts (`admin@cora.local`, `supervisor@cora.local`,
+      `officer@cora.local`, `admi@skf.com`, `james@cora.com`) from any database
+      that is not a local demo.
+- [ ] Serve over HTTPS and set `session.cookie_secure = 1`.
+- [ ] Replace `CORA_SUPPORT_EMAIL` in `includes/subscription.php` with the real
+      address that lapsed companies are told to write to.
+- [ ] Put real credentials in `config/messaging.php` before anyone believes an
+      SMS was sent — the “simulated delivery” notice in the send confirmation
+      disappears once a real key is present.
+- [ ] Schedule `scripts/rescore_daily.php` once a day (cron or a host scheduler).
+- [ ] Take database backups; `activity_log` is append-only by trigger, so it is
+      the audit trail and must not be truncated.
+- [ ] The browser must reach the app over one origin: there is no CORS setup,
+      so do not split frontend and backend across domains.

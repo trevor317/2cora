@@ -3,3 +3,8 @@ node_modules/
 *.log
 /vendor/
 composer.phar
+
+# local deployment secrets
+.env
+.env.*
+!.env.example
