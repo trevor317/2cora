@@ -19,9 +19,9 @@ services:
       DB_PASS: cora_codespace_pw
     ports:
       - "8080:80"
-    volumes:
-      # so edits in the editor are live on the served site
-      - ..:/var/www/html:cached
+    # No volume here on purpose: devcontainer.json mounts the checkout at
+    # /var/www/html itself (workspaceMount). Two mounts on the same target is a
+    # Docker error, and letting the editor own it keeps live edits working.
 
   db:
     image: mariadb:10.11

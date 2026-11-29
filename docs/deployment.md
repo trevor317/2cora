@@ -151,6 +151,12 @@ The repository already contains a `.devcontainer`, so:
 3. In the **Ports** tab, port **8080** is forwarded; open it (visibility is set
    to public in `.devcontainer/devcontainer.json`, so the URL works for anyone).
 
+> **If VS Code says** *"Starting directory (cwd) /var/www/html does not exist"* — the
+> container started without the repository mounted where Apache serves from.
+> The fix is already in `.devcontainer/`: `workspaceMount` binds the checkout to
+> `/var/www/html`. Pull the latest commit, then run **Codespaces: Rebuild
+> Container** (Command Palette) so the new mount is applied.
+
 Limits to know: a Codespace **stops when idle** (30 minutes by default) and the
 forwarded URL dies with it — start it again to get the same app back on a new
 URL. Free accounts get 120 core-hours a month, which is roughly 60 hours of a

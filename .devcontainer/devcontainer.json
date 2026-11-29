@@ -3,6 +3,10 @@
   "dockerComposeFile": "docker-compose.yml",
   "service": "app",
   "workspaceFolder": "/var/www/html",
+  // VS Code mounts the checkout here itself. Without this line the folder can be
+  // missing on a fresh container ("Starting directory does not exist"), because
+  // nothing was binding the repository to Apache's document root.
+  "workspaceMount": "source=${localWorkspaceFolder},target=/var/www/html,type=bind",
 
   // 8080 is where Apache is published by the compose file. Codespaces forwards
   // it; set its visibility to Public in the Ports tab to share the link.
