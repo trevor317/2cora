@@ -126,6 +126,40 @@ This is closest to the XAMPP setup you develop on.
 
 ---
 
+## 4a. GitHub: what it can and cannot do
+
+**GitHub Pages cannot host this app.** Pages serves static files only — no PHP
+runtime, no MySQL. Uploading CORA there would publish the `.php` source as
+downloadable text with nothing executing. It is the same limitation as Vercel.
+
+What GitHub *can* do for free:
+
+| Feature | Use it for |
+|---|---|
+| **Codespaces** (120 core-hours/month on the Free plan) | Running the **real app** — Apache, PHP 8.2 and MariaDB — in a browser-accessible environment |
+| Actions | Building and pushing the Docker image, running `php -l` on every push |
+| Pages | A static landing page or documentation, never the application |
+
+### Run CORA free in a Codespace
+
+The repository already contains a `.devcontainer`, so:
+
+1. On the GitHub page for `trevor317/2cora`: **Code → Codespaces → Create codespace on main**.
+2. Wait for the build. `scripts/codespace_bootstrap.sh` starts MariaDB, imports
+   the schema and creates an administrator, printing the credentials in the
+   terminal.
+3. In the **Ports** tab, port **8080** is forwarded; open it (visibility is set
+   to public in `.devcontainer/devcontainer.json`, so the URL works for anyone).
+
+Limits to know: a Codespace **stops when idle** (30 minutes by default) and the
+forwarded URL dies with it — start it again to get the same app back on a new
+URL. Free accounts get 120 core-hours a month, which is roughly 60 hours of a
+2-core machine. The database lives in the Codespace volume and is discarded if
+the Codespace is deleted, so this is a demo and development environment, not a
+place for a real loan book.
+
+---
+
 ## 4b. Hosting it for free
 
 Free PHP hosting still exists; what does not exist is free hosting that behaves

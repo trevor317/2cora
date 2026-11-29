@@ -1,0 +1,46 @@
+# Runs CORA inside a GitHub Codespace: Apache + PHP 8.2 in one container,
+# MariaDB in another, the schema imported on first boot.
+#
+# Everything the app needs comes from the repository — no local XAMPP, no
+# separate database server.
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_NAME: cora_db
+      DB_USER: cora
+      DB_PASS: cora_codespace_pw
+    ports:
+      - "8080:80"
+    volumes:
+      # so edits in the editor are live on the served site
+      - ..:/var/www/html:cached
+
+  db:
+    image: mariadb:10.11
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+    environment:
+      MARIADB_DATABASE: cora_db
+      MARIADB_USER: cora
+      MARIADB_PASSWORD: cora_codespace_pw
+      MARIADB_ROOT_PASSWORD: cora_codespace_root_pw
+    volumes:
+      - cora_db:/var/lib/mysql
+      - ../cora_schema_mysql.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  cora_db:
