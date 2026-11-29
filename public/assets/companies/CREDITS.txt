@@ -1,0 +1,15 @@
+Company cover photographs — platform overview (dashboard.php?scope=companies)
+
+Source: Pexels (https://www.pexels.com). Pexels license: free for commercial use,
+no attribution required, no permission needed. The photos below are used unmodified
+apart from a lossless crop to 1000x520 on the Pexels CDN (fit=crop) and a CSS tint
+applied in the page — they are not resold or redistributed as stock.
+
+cover-coffee-picking.jpg  pexels photo 36040325
+cover-shopkeeper.jpg      pexels photo 30019572
+cover-market-woman.jpg    pexels photo 20068076
+cover-coffee-grove.jpg    pexels photo 7125689
+cover-tailoring.jpg       pexels photo 30487814
+cover-street-trade.jpg    pexels photo 38786345
+cover-kiosk.jpg           pexels photo 30848031
+cover-textiles.jpg        pexels photo 37410456

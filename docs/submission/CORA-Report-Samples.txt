@@ -1,0 +1,200 @@
+CORA - SAMPLE CODE SECTIONS
+==============================================================================
+
+A. Database connection (config/database.php)
+--------------------------------------------
+The connection file below is included by every page. It opens one PDO connection to the cora_db schema using the utf8mb4 character set, switches PDO to exception mode so that SQL errors are reported during development, and sets associative arrays as the default fetch mode. Host, port, database name and credentials are read from environment variables with local defaults, so a deployed copy never carries a password in source control.
+
+[config/database.php - lines 1-30]
+<?php
+/**
+ * Database connection configuration for CORA
+ * MySQL 8.0+ / MariaDB 10.4+ with PDO
+ */
+
+require_once __DIR__ . '/../includes/uuid.php';
+
+$config = [
+    'host'     => getenv('DB_HOST') ?: 'localhost',
+    'port'     => getenv('DB_PORT') ?: '3306',
+    'database' => getenv('DB_NAME') ?: 'cora_db',
+    'username' => getenv('DB_USER') ?: 'root',
+    'password' => getenv('DB_PASS') ?: '',
+    'charset'  => 'utf8mb4',
+];
+
+/**
+ * Get PDO connection with error mode set to exceptions
+ */
+function getDbConnection(array $config): PDO
+{
+    $dsn = "mysql:host={$config['host']};port={$config['port']};dbname={$config['database']};charset={$config['charset']}";
+
+    $options = [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => true,
+        PDO::ATTR_PERSISTENT         => false,
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4",
+
+Centralising the connection supports the data tier of the architecture and avoids repeating credentials on every page.
+
+B. Role-based redirection on the login page
+-------------------------------------------
+When a user who is already logged in opens the login page, the system sends them straight to the landing page for their role instead of showing the form again. After a successful sign-in the role is read from the USER row and passed to landingPageForRole(), which returns the platform owner the company portfolio, an officer their task list, and every other staff member the dashboard.
+
+[public/login.php - lines 26-30]
+// Already signed in? Go straight to the landing page for the stored role.
+if (isset($_SESSION['user_id']) && empty($_SESSION['must_change_password'])) {
+    header('Location: ' . landingPageForRole(currentRole()));
+    exit;
+}
+
+[public/login.php - lines 40-53]
+        $user = loginUser($db, $email, $_POST['password'] ?? '');
+
+        if (!$user) {
+            // One message for every failure: no account enumeration.
+            $error = 'Incorrect email or password.';
+        } elseif (!empty($_SESSION['must_change_password'])) {
+            header('Location: profile.php?first=1');
+            exit;
+        } else {
+            header('Location: ' . landingPageForRole($user['Role_ID']));
+            exit;
+        }
+    }
+}
+
+[includes/auth.php - lines 328-335]
+function landingPageForRole(string $role): string
+{
+    return match ($role) {
+        ROLE_SUPER_ADMIN => 'organizations.php',
+        ROLE_OFFICER     => 'my_tasks.php',
+        default          => 'dashboard.php',
+    };
+}
+
+Because the redirect is derived from the stored role rather than a field posted by the browser, a user cannot choose their own landing page, and an existing session never sees the login form again.
+
+C. Risk score calculation in the collections engine
+---------------------------------------------------
+When an account is scored, the engine normalises every risk factor onto a common 0–100 scale, multiplies each normalised value by its configured weight, and sums the contributions to give the account a score between 0 and 100. The caps below mean 90 days overdue, 6 missed instalments, 5 failed contact attempts and 3 broken promises each count as a full 100 for their factor. Weights are validated to total exactly 100, and three broken promises escalate the account to High regardless of the arithmetic score.
+
+[includes/risk_engine.php - lines 11-20]
+const CAP_DAYS_OVERDUE = 90;      // 90 days = 100
+const CAP_MISSED_INSTALMENTS = 6; // 6 missed = 100
+const CAP_FAILED_ATTEMPTS = 5;    // 5 failed = 100
+const CAP_BROKEN_PROMISES = 3;    // 3 broken promises triggers escalation
+
+// Priority bands
+const PRIORITY_LOW = 'Low';
+const PRIORITY_MEDIUM = 'Medium';
+const PRIORITY_HIGH = 'High';
+const PRIORITY_CRITICAL = 'Critical';
+
+[includes/risk_engine.php - lines 42-123]
+function calculateRiskScore(array $inputs, array $weights, array $thresholds = []): array
+{
+    // Default thresholds
+    $thresholds += [
+        'low' => 39,
+        'medium' => 59,
+        'high' => 79,
+    ];
+
+    // Validate weights total exactly 100
+    $weightSum = array_sum($weights);
+    if ($weightSum !== 100) {
+        throw new InvalidArgumentException("Weights must total 100, got: $weightSum");
+    }
+
+    // Extract inputs with defaults
+    $daysOverdue = (int)($inputs['days_overdue'] ?? 0);
+    $outstandingBalance = (float)($inputs['outstanding_balance'] ?? 0);
+    $totalPayable = (float)($inputs['total_payable'] ?? 0);
+    $missedInstalments = (int)($inputs['missed_instalments'] ?? 0);
+    $failedAttempts = (int)($inputs['failed_attempts'] ?? 0);
+    $brokenPromises = (int)($inputs['broken_promises'] ?? 0);
+    $amountPaid = (float)($inputs['amount_paid'] ?? 0);
+
+    // Normalize each factor to 0-100
+    $normalized = [];
+
+    // Days overdue: capped at 90 days = 100
+    $normalized['days_overdue'] = min(100, ($daysOverdue / CAP_DAYS_OVERDUE) * 100);
+
+    // Outstanding balance: outstanding / total_payable * 100
+    if ($totalPayable > 0) {
+        $normalized['outstanding_balance'] = min(100, ($outstandingBalance / $totalPayable) * 100);
+    } else {
+        $normalized['outstanding_balance'] = 0;
+    }
+
+    // Missed instalments: capped at 6 = 100
+    $normalized['missed_instalments'] = min(100, ($missedInstalments / CAP_MISSED_INSTALMENTS) * 100);
+
+    // Failed attempts: capped at 5 = 100
+    $normalized['failed_contact_attempts'] = min(100, ($failedAttempts / CAP_FAILED_ATTEMPTS) * 100);
+
+    // Broken promises: used for escalation, also contribute to score
+    $normalized['broken_promises'] = min(100, ($brokenPromises / CAP_BROKEN_PROMISES) * 100);
+
+    // Repayment history: 100 - (amount_paid / total_payable * 100)
+    if ($totalPayable > 0) {
+        $normalized['repayment_history'] = 100 - min(100, ($amountPaid / $totalPayable) * 100);
+    } else {
+        $normalized['repayment_history'] = 0;
+    }
+
+    // Calculate weighted score
+    $score = 0;
+    $breakdown = [];
+
+    foreach ($weights as $key => $weight) {
+        $value = $normalized[$key] ?? 0;
+        $contribution = ($value * $weight) / 100;
+        $score += $contribution;
+        $breakdown[$key] = [
+            'normalized' => round($value, 2),
+            'weight' => $weight,
+            'contribution' => round($contribution, 2),
+        ];
+    }
+
+    $score = (int)round($score);
+
+    // Escalation override: 3+ broken promises = at least High
+    $basePriority = getPriorityFromScore($score, $thresholds);
+    $priority = $brokenPromises >= CAP_BROKEN_PROMISES
+        ? maxPriority($basePriority, PRIORITY_HIGH)
+        : $basePriority;
+
+    return [
+        'score' => $score,
+        'priority' => $priority,
+        'breakdown' => $breakdown,
+    ];
+}
+
+[includes/risk_engine.php - lines 128-140]
+function getPriorityFromScore(int $score, array $thresholds): string
+{
+    if ($score <= $thresholds['low']) {
+        return PRIORITY_LOW;
+    }
+    if ($score <= $thresholds['medium']) {
+        return PRIORITY_MEDIUM;
+    }
+    if ($score <= $thresholds['high']) {
+        return PRIORITY_HIGH;
+    }
+    return PRIORITY_CRITICAL;
+}
+
+Normalising before weighting keeps factors measured in different units — days, shillings and counts — comparable, while returning the per-factor breakdown lets an officer explain any score to a supervisor.
+
+D. Other implemented areas
+--------------------------
+Other areas of the full codebase include company and staff administration for the platform owner, customer and loan-account registration with Ugandan mobile-number validation, the activity log that records every step so the platform owner can see what happened, payment recording and voiding, promise-to-pay handling, the SMS notification helpers, the ranked collection queue, officer availability tracking, and the reporting queries behind the dashboard.

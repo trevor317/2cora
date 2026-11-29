@@ -1,0 +1,3538 @@
+CORA - SOURCE CODE APPENDIX
+Final source listing of the key files.
+==============================================================================
+
+INDEX
+  includes/auth.php  (460 lines)
+      Authentication, roles, sessions and the paused-company guard
+  includes/phone.php  (76 lines)
+      Ugandan phone-number rules and E.164 normalisation
+  includes/activity_actions.php  (88 lines)
+      Audit action registry: labels, categories, severity
+  public/activity_log.php  (381 lines)
+      Activity log: platform-wide for super admin, company-scoped for staff
+  includes/messaging.php  (185 lines)
+      SMS normalisation (now delegates to includes/phone.php)
+  public/switch_org.php  (55 lines)
+      Platform owner opening a company (writes the company_viewed trail)
+  public/customer_add.php  (139 lines)
+      Customer creation with server-side phone validation
+  includes/customer_modal.php  (166 lines)
+      Quick-add customer dialog
+  includes/cora_navigation.php  (201 lines)
+      Side navigation, incl. the super-admin System log entry
+  public/login.php  (181 lines)
+      Sign-in page: teal design and inline SVG field icons
+  includes/theme.php  (1417 lines)
+      Design system: teal/mint palette shared by every role
+  tests/phone_test.php  (86 lines)
+      Automated tests for the phone rules
+
+Total lines listed: 3435
+
+==============================================================================
+FILE: includes/auth.php
+460 lines - Authentication, roles, sessions and the paused-company guard
+==============================================================================
+
+<?php
+/**
+ * Authentication, session and role helpers.
+ *
+ * Role model
+ * ----------
+ *   super_admin  Platform owner (you). Sees and can switch into every company,
+ *                creates companies and their first admins. Never scoped to one
+ *                organization.
+ *   admin        Company administrator for exactly one organization. Full rights
+ *                inside that company (staff, risk weights, payments, tasks).
+ *   supervisor   Legacy alias kept for old rows; treated as an admin inside the
+ *                organization. The migration converts existing supervisors to
+ *                admin.
+ *   officer      Collections officer. Sees their organization's portfolio and
+ *                only their own tasks.
+ *
+ * The role is *never* chosen by the person logging in: it is read from the
+ * USER row and stored in the session by loginUser().
+ */
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+const ROLE_SUPER_ADMIN = 'super_admin';
+const ROLE_ADMIN       = 'admin';
+const ROLE_SUPERVISOR  = 'supervisor';
+const ROLE_OFFICER     = 'officer';
+
+const ALL_ROLES = [ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_SUPERVISOR, ROLE_OFFICER];
+const ADMIN_ROLES = [ROLE_SUPER_ADMIN, ROLE_ADMIN, ROLE_SUPERVISOR];
+const STAFF_ROLES = [ROLE_ADMIN, ROLE_SUPERVISOR, ROLE_OFFICER];
+
+/**
+ * Regenerate session ID to prevent session fixation
+ */
+function regenerateSession(): void
+{
+    // Session fixation is an HTTP concern; CLI scripts have no headers to send.
+    if (PHP_SAPI === 'cli') {
+        return;
+    }
+    if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+        session_regenerate_id(true);
+    }
+}
+
+/**
+ * Generate a CSRF token
+ */
+function csrfGenerateToken(): string
+{
+    if (empty($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+/**
+ * Replace the CSRF token (call after login/logout so a token issued to an
+ * anonymous visitor can never be reused by an authenticated one).
+ */
+function csrfRotateToken(): string
+{
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    return $_SESSION['csrf_token'];
+}
+
+/**
+ * Validate CSRF token
+ */
+function csrfValidateToken(string $token): bool
+{
+    return isset($_SESSION['csrf_token'])
+        && is_string($token)
+        && $token !== ''
+        && hash_equals($_SESSION['csrf_token'], $token);
+}
+
+/**
+ * Require user to be logged in, otherwise redirect to login
+ */
+function requireLogin(): void
+{
+    if (!isset($_SESSION['user_id'])) {
+        header('Location: login.php');
+        exit;
+    }
+
+    // Staff flagged for a password change may only reach the change page.
+    $current = basename($_SERVER['PHP_SELF'] ?? '');
+    if (!empty($_SESSION['must_change_password'])
+        && currentRole() !== ROLE_OFFICER
+        && !in_array($current, ['profile.php', 'logout.php'], true)) {
+        header('Location: profile.php?first=1');
+        exit;
+    }
+
+    // If the platform owner pauses this company, end open sessions too. Checked
+    // at most once a minute so normal requests stay cheap. Super admins keep
+    // their session: their own organization is not the company they work in.
+    if (currentRole() !== ROLE_SUPER_ADMIN
+        && !empty($_SESSION['organization_id'])
+        && (int)($_SESSION['org_checked_at'] ?? 0) < time() - 60) {
+        $cfg = $GLOBALS['config'] ?? null;
+        if (is_array($cfg)) {
+            require_once __DIR__ . '/../config/database.php';
+            $pdo = getDbConnection($cfg);
+            $stmt = $pdo->prepare("SELECT Is_Active FROM ORGANIZATION WHERE Organization_ID = ?");
+            $stmt->execute([$_SESSION['organization_id']]);
+            if ((int)$stmt->fetchColumn() !== 1) {
+                logoutUser($pdo, 'login.php?company=inactive');
+            }
+            $_SESSION['org_checked_at'] = time();
+        }
+    }
+}
+
+/**
+ * Company-scoped pages (accounts, customers, payments, promises, risk…).
+ *
+ * A super admin does not belong to a company: they must open one from the
+ * platform portfolio first. Company staff are always inside their own company.
+ */
+function requireCompanyScope(): void
+{
+    if (currentRole() === ROLE_SUPER_ADMIN && empty($_SESSION['cora_company_view'])) {
+        $_SESSION['flash_error'] = 'Open a company first to work on its accounts, payments and promises.';
+        header('Location: dashboard.php?scope=companies');
+        exit;
+    }
+}
+
+/**
+ * Get current logged-in user row, or null
+ */
+function getCurrentUser(PDO $pdo): ?array
+{
+    if (!isset($_SESSION['user_id'])) {
+        return null;
+    }
+
+    $stmt = $pdo->prepare("SELECT * FROM `USER` WHERE User_ID = ?");
+    $stmt->execute([$_SESSION['user_id']]);
+    $user = $stmt->fetch();
+
+    return $user ?: null;
+}
+
+/**
+ * Role of the signed-in user, read from the session (set at login from the DB).
+ */
+function currentRole(): string
+{
+    return $_SESSION['role_id'] ?? ROLE_OFFICER;
+}
+
+/**
+ * Is the signed-in user the platform owner?
+ */
+function isSuperAdmin(): bool
+{
+    return currentRole() === ROLE_SUPER_ADMIN;
+}
+
+/**
+ * Company-level administrator (admin, legacy supervisor, or super admin).
+ */
+function isAdmin(): bool
+{
+    return in_array(currentRole(), ADMIN_ROLES, true);
+}
+
+/**
+ * True when the signed-in user holds one of the requested roles.
+ * A super admin satisfies every role requirement.
+ */
+function hasRole(string ...$roles): bool
+{
+    $role = currentRole();
+
+    if ($role === ROLE_SUPER_ADMIN) {
+        return true;
+    }
+
+    foreach ($roles as $wanted) {
+        if ($role === $wanted) {
+            return true;
+        }
+        // "admin" also means the legacy supervisor role.
+        if ($wanted === ROLE_ADMIN && $role === ROLE_SUPERVISOR) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Require one of the given roles, otherwise render 403.
+ */
+function requireRole(string ...$roles): void
+{
+    requireLogin();
+
+    if (!hasRole(...$roles)) {
+        http_response_code(403);
+        include __DIR__ . '/403.php';
+        exit;
+    }
+}
+
+/**
+ * Active organization for the current session.
+ *
+ * Normal staff are locked to their own organization. A super admin starts on
+ * their home organization and may switch (switch_org.php validates the target).
+ */
+function currentOrganizationId(): string
+{
+    return (string)($_SESSION['organization_id'] ?? '');
+}
+
+/**
+ * Refresh the "last seen" marker used by the stale-officer sweep.
+ */
+function touchLastSeen(PDO $pdo, string $userId): void
+{
+    try {
+        $stmt = $pdo->prepare("UPDATE `USER` SET Last_Seen_At = NOW() WHERE User_ID = ?");
+        $stmt->execute([$userId]);
+    } catch (PDOException $e) {
+        // Non-critical: never block a page render on this.
+        error_log('touchLastSeen failed: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Log in a user with email + password only.
+ *
+ * The role is taken from the database row, so the login page cannot be used to
+ * choose a role. Returns the user row on success, null on any failure.
+ */
+function loginUser(PDO $pdo, string $email, string $password): ?array
+{
+    $email = trim($email);
+    if ($email === '' || $password === '') {
+        return null;
+    }
+
+    $stmt = $pdo->prepare("SELECT * FROM `USER` WHERE Email = ?");
+    $stmt->execute([$email]);
+    $user = $stmt->fetch();
+
+    // Always run a hash comparison so a missing account is not faster to probe.
+    $hash = $user['Password_Hash'] ?? '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
+    if (!password_verify($password, $hash) || !$user) {
+        logLoginAttempt($pdo, $user['Organization_ID'] ?? null, $user['User_ID'] ?? null, $email, false);
+        return null;
+    }
+
+    if ((int)$user['Is_Active'] !== 1) {
+        logLoginAttempt($pdo, $user['Organization_ID'], $user['User_ID'], $email, false);
+        return null;
+    }
+
+    // A company can be paused by the platform owner; its staff cannot sign in then.
+    // Super admins are exempt: the platform owner must always be able to sign in,
+    // otherwise pausing the company they are homed in locks them out permanently.
+    $orgStmt = $pdo->prepare("SELECT Is_Active FROM ORGANIZATION WHERE Organization_ID = ?");
+    $orgStmt->execute([$user['Organization_ID']]);
+    $homeOrgActive = (int)$orgStmt->fetchColumn() === 1;
+    if (!$homeOrgActive && $user['Role_ID'] !== ROLE_SUPER_ADMIN) {
+        logLoginAttempt($pdo, $user['Organization_ID'], $user['User_ID'], $email, false);
+        return null;
+    }
+
+    // Prevent session fixation before writing anything to the session.
+    regenerateSession();
+    csrfRotateToken();
+
+    $_SESSION['user_id']           = $user['User_ID'];
+    $_SESSION['role_id']           = $user['Role_ID'];
+    $_SESSION['full_name']         = $user['Full_Name'];
+    $_SESSION['email']             = $user['Email'];
+    $_SESSION['home_organization_id'] = $user['Organization_ID'];
+    $_SESSION['organization_id']   = $user['Organization_ID'];
+    $_SESSION['status']            = 'logged_in';
+    $_SESSION['must_change_password'] = (int)$user['Must_Change_Password'] === 1;
+    $_SESSION['ip']                = $_SERVER['REMOTE_ADDR'] ?? '';
+    $_SESSION['login_at']          = time();
+
+    // Super admins start on their home organization but may switch. If that
+    // company is paused, start them in the first active one instead so their
+    // session is never pointed at a paused company.
+    $workingOrgId = $user['Organization_ID'];
+    if ($user['Role_ID'] === ROLE_SUPER_ADMIN && !$homeOrgActive) {
+        $fb = $pdo->prepare("SELECT Organization_ID FROM ORGANIZATION
+            WHERE Is_Active = 1 ORDER BY Created_At ASC LIMIT 1");
+        $fb->execute();
+        $fallbackId = $fb->fetchColumn();
+        if ($fallbackId) {
+            $workingOrgId = $fallbackId;
+            $_SESSION['organization_id'] = $fallbackId;
+        }
+    }
+
+    $stmt = $pdo->prepare("SELECT Organization_Name FROM ORGANIZATION WHERE Organization_ID = ?");
+    $stmt->execute([$workingOrgId]);
+    $_SESSION['organization_name'] = (string)($stmt->fetchColumn() ?: '');
+
+    // Officers/supervisors go straight to work; admins to the dashboard.
+    $initialStatus = in_array($user['Role_ID'], [ROLE_OFFICER], true) ? 'available' : 'logged_in';
+    updateUserStatus($pdo, $user['User_ID'], $initialStatus);
+    touchLastSeen($pdo, $user['User_ID']);
+
+    logLoginAttempt($pdo, $user['Organization_ID'], $user['User_ID'], $email, true);
+
+    // Re-read so the caller sees the updated Status column.
+    $user['Status'] = $initialStatus;
+    return $user;
+}
+
+/**
+ * Landing page for a role after login / org switch.
+ */
+function landingPageForRole(string $role): string
+{
+    return match ($role) {
+        ROLE_SUPER_ADMIN => 'organizations.php',
+        ROLE_OFFICER     => 'my_tasks.php',
+        default          => 'dashboard.php',
+    };
+}
+
+/**
+ * Write a login_success / login_failed audit row.
+ */
+function logLoginAttempt(PDO $pdo, ?string $orgId, ?string $userId, string $email, bool $success): void
+{
+    if (!$orgId) {
+        return; // Activity log requires an organization.
+    }
+
+    try {
+        $stmt = $pdo->prepare("
+            INSERT INTO ACTIVITY_LOG (Log_ID, Organization_ID, User_ID, Action, Description, IP_Address)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ");
+        $stmt->execute([
+            generateUUID(),
+            $orgId,
+            $userId,
+            $success ? 'login_success' : 'login_failed',
+            $success ? "Signed in as {$email}" : "Failed sign-in for {$email}",
+            $_SERVER['REMOTE_ADDR'] ?? null,
+        ]);
+    } catch (PDOException $e) {
+        error_log('login audit failed: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Log out current user
+ */
+function logoutUser(PDO $pdo, string $redirect = 'login.php'): void
+{
+    if (isset($_SESSION['user_id'])) {
+        $stmt = $pdo->prepare("UPDATE `USER` SET Status = 'offline' WHERE User_ID = ?");
+        $stmt->execute([$_SESSION['user_id']]);
+    }
+
+    $_SESSION = [];
+    if (ini_get('session.use_cookies')) {
+        $params = session_get_cookie_params();
+        setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+    }
+    session_destroy();
+
+    header('Location: ' . $redirect);
+    exit;
+}
+
+/**
+ * Update user availability status
+ */
+function updateUserStatus(PDO $pdo, string $userId, string $status): void
+{
+    $validStatuses = ['offline', 'logged_in', 'available', 'busy', 'paused'];
+    if (!in_array($status, $validStatuses, true)) {
+        return;
+    }
+
+    $stmt = $pdo->prepare("UPDATE `USER` SET Status = ?, Status_Changed_At = NOW() WHERE User_ID = ?");
+    $stmt->execute([$status, $userId]);
+
+    if (isset($_SESSION['user_id']) && $_SESSION['user_id'] === $userId) {
+        $_SESSION['status'] = $status;
+    }
+}
+
+/**
+ * Create a new staff user (returns the new User_ID).
+ *
+ * The caller is responsible for authorization and for the temporary password
+ * handling shown on screen.
+ */
+function createUser(PDO $pdo, array $data): string
+{
+    $role = $data['role_id'] ?? ROLE_OFFICER;
+    if (!in_array($role, ALL_ROLES, true)) {
+        throw new InvalidArgumentException('Invalid role.');
+    }
+
+    $userId = generateUUID();
+    $passwordHash = password_hash($data['password'], PASSWORD_DEFAULT);
+
+    $stmt = $pdo->prepare("
+        INSERT INTO `USER` (User_ID, Organization_ID, Role_ID, Full_Name, Email, Password_Hash, Status, Is_Active, Must_Change_Password)
+        VALUES (?, ?, ?, ?, ?, ?, 'offline', 1, 1)
+    ");
+    $stmt->execute([
+        $userId,
+        $data['organization_id'],
+        $role,
+        $data['full_name'],
+        $data['email'],
+        $passwordHash,
+    ]);
+
+    return $userId;
+}
+
+/**
+ * Change the password of the signed-in user.
+ *
+ * @return array{ok: bool, error?: string}
+ */
+function changeOwnPassword(PDO $pdo, string $userId, string $current, string $new): array
+{
+    $stmt = $pdo->prepare("SELECT Password_Hash FROM `USER` WHERE User_ID = ?");
+    $stmt->execute([$userId]);
+    $hash = $stmt->fetchColumn();
+
+    if (!$hash || !password_verify($current, $hash)) {
+        return ['ok' => false, 'error' => 'Your current password is incorrect.'];
+    }
+
+    if (strlen($new) < 8) {
+        return ['ok' => false, 'error' => 'The new password must be at least 8 characters.'];
+    }
+
+    $stmt = $pdo->prepare("UPDATE `USER` SET Password_Hash = ?, Must_Change_Password = 0 WHERE User_ID = ?");
+    $stmt->execute([password_hash($new, PASSWORD_DEFAULT), $userId]);
+
+    $_SESSION['must_change_password'] = false;
+
+    return ['ok' => true];
+}
+
+==============================================================================
+FILE: includes/phone.php
+76 lines - Ugandan phone-number rules and E.164 normalisation
+==============================================================================
+
+<?php
+/**
+ * Ugandan phone number rules.
+ *
+ * Uganda mobile numbers are 9-digit national significant numbers that begin
+ * with 7 — dialled locally as 07XXXXXXXX or internationally as +2567XXXXXXXX.
+ * Numbers are stored in E.164 form (+256XXXXXXXXX) so SMS sending and
+ * duplicate detection both work off one canonical string.
+ *
+ * Length ceilings:
+ *   - E.164 caps an international number at 15 digits, so anything longer is
+ *     rejected outright on the server.
+ *   - The form field itself allows 19 characters, which is enough for
+ *     "+256 772 123 456" or "0772 123 456" with separators to spare.
+ */
+
+const UGANDA_PHONE_HINT      = 'Enter a Ugandan mobile number, e.g. 0772 123 456 or +256 772 123 456.';
+const UGANDA_PHONE_MAX_DIGITS = 15; // E.164 ceiling (whole number, country code included)
+const UGANDA_PHONE_MAX_CHARS  = 19; // what the text field accepts, separators included
+
+/**
+ * Normalise to E.164 (+2567XXXXXXXX) or return null when the input is not a
+ * Ugandan mobile number.
+ */
+function normalizeUgandaPhoneStrict(string $raw): ?string
+{
+    $value = trim($raw);
+    if ($value === '') {
+        return null;
+    }
+
+    // Digits plus the usual human separators only — no letters, no junk.
+    if (!preg_match('/^\+?[0-9()\s.\-]+$/', $value)) {
+        return null;
+    }
+
+    $digits = preg_replace('/\D+/', '', $value) ?? '';
+    if ($digits === '') {
+        return null;
+    }
+    if (strlen($digits) > UGANDA_PHONE_MAX_DIGITS) {
+        return null; // too long to be a real number
+    }
+
+    // Fold the accepted country-code spellings down to the 9-digit NSN.
+    if (str_starts_with($digits, '00256')) {
+        $digits = substr($digits, 2); // 00256… -> 256…
+    }
+
+    if (str_starts_with($digits, '256')) {
+        $nsn = substr($digits, 3);
+    } elseif (str_starts_with($digits, '0')) {
+        $nsn = substr($digits, 1);
+    } else {
+        $nsn = $digits;
+    }
+
+    // Exactly 9 digits, starting with 7 (Ugandan mobile ranges 070–079).
+    if (!preg_match('/^7\d{8}$/', $nsn)) {
+        return null;
+    }
+
+    return '+256' . $nsn;
+}
+
+/** True when the value is an acceptable Ugandan mobile number. */
+function isUgandaPhone(string $raw): bool
+{
+    return normalizeUgandaPhoneStrict($raw) !== null;
+}
+
+/** User-facing error message, or null when the number is fine. */
+function ugandaPhoneError(string $raw): ?string
+{
+    return normalizeUgandaPhoneStrict($raw) === null ? UGANDA_PHONE_HINT : null;
+}
+
+==============================================================================
+FILE: includes/activity_actions.php
+88 lines - Audit action registry: labels, categories, severity
+==============================================================================
+
+<?php
+/**
+ * Action registry for activity log.
+ */
+
+const ACTIVITY_REGISTRY = [
+    'status_changed' => ['label' => 'Status changed', 'category' => 'Staff and access', 'severity' => 'info'],
+    'tasks_released' => ['label' => 'Tasks released', 'category' => 'Tasks', 'severity' => 'notice'],
+    'officer_timed_out' => ['label' => 'Officer timed out', 'category' => 'Staff and access', 'severity' => 'notice'],
+    'tasks_distributed' => ['label' => 'Tasks distributed', 'category' => 'Tasks', 'severity' => 'notice'],
+    'task_reassigned' => ['label' => 'Task reassigned', 'category' => 'Tasks', 'severity' => 'notice'],
+    'task_started' => ['label' => 'Task started', 'category' => 'Tasks', 'severity' => 'info'],
+    'task_completed' => ['label' => 'Task completed', 'category' => 'Tasks', 'severity' => 'notice'],
+    'officer_created' => ['label' => 'Officer created', 'category' => 'Staff and access', 'severity' => 'important'],
+    'officer_deactivated' => ['label' => 'Officer deactivated', 'category' => 'Staff and access', 'severity' => 'important'],
+    'officer_reactivated' => ['label' => 'Officer reactivated', 'category' => 'Staff and access', 'severity' => 'info'],
+    'password_reset' => ['label' => 'Password reset', 'category' => 'Staff and access', 'severity' => 'important'],
+    'officer_forced_offline' => ['label' => 'Officer forced offline', 'category' => 'Staff and access', 'severity' => 'important'],
+    'password_changed' => ['label' => 'Password changed', 'category' => 'Staff and access', 'severity' => 'info'],
+    'risk_weights_changed' => ['label' => 'Risk weights changed', 'category' => 'Scoring', 'severity' => 'important'],
+    'payment_recorded' => ['label' => 'Payment recorded', 'category' => 'Payments', 'severity' => 'notice'],
+    'payment_voided' => ['label' => 'Payment voided', 'category' => 'Payments', 'severity' => 'important'],
+    'promise_recorded' => ['label' => 'Promise recorded', 'category' => 'Promises', 'severity' => 'info'],
+    'promise_fulfilled' => ['label' => 'Promise fulfilled', 'category' => 'Promises', 'severity' => 'notice'],
+    'promise_broken' => ['label' => 'Promise broken', 'category' => 'Promises', 'severity' => 'important'],
+    'message_sent' => ['label' => 'Message sent', 'category' => 'Messaging', 'severity' => 'info'],
+    'priority_escalated' => ['label' => 'Priority escalated', 'category' => 'Scoring', 'severity' => 'important'],
+    'rescore_failed' => ['label' => 'Rescore failed', 'category' => 'Scoring', 'severity' => 'important'],
+    'login_success' => ['label' => 'Login success', 'category' => 'Staff and access', 'severity' => 'info'],
+    'login_failed' => ['label' => 'Login failed', 'category' => 'Staff and access', 'severity' => 'important'],
+    'logout' => ['label' => 'Logout', 'category' => 'Staff and access', 'severity' => 'info'],
+    'do_not_contact_changed' => ['label' => 'Do Not Contact changed', 'category' => 'Accounts', 'severity' => 'important'],
+    'sms_settings_changed' => ['label' => 'SMS settings changed', 'category' => 'Settings', 'severity' => 'important'],
+    'activity_log_exported' => ['label' => 'Activity log exported', 'category' => 'System', 'severity' => 'notice'],
+    'company_created' => ['label' => 'Company created', 'category' => 'Companies', 'severity' => 'important'],
+    'company_deactivated' => ['label' => 'Company paused', 'category' => 'Companies', 'severity' => 'important'],
+    'company_activated' => ['label' => 'Company reactivated', 'category' => 'Companies', 'severity' => 'notice'],
+    'import_uploaded' => ['label' => 'Import uploaded', 'category' => 'System', 'severity' => 'notice'],
+    'import_committed' => ['label' => 'Import committed', 'category' => 'System', 'severity' => 'important'],
+    'import_discarded' => ['label' => 'Import discarded', 'category' => 'System', 'severity' => 'notice'],
+    'import_rescored' => ['label' => 'Import rescored', 'category' => 'System', 'severity' => 'notice'],
+    'organization_created' => ['label' => 'Company registered', 'category' => 'Companies', 'severity' => 'important'],
+    'company_viewed' => ['label' => 'Company opened by platform owner', 'category' => 'Companies', 'severity' => 'notice'],
+    'risk_score_calculated' => ['label' => 'Risk score calculated', 'category' => 'Scoring', 'severity' => 'info'],
+    'scores_recalculated' => ['label' => 'Scores recalculated', 'category' => 'Scoring', 'severity' => 'notice'],
+    'task_assigned' => ['label' => 'Task assigned', 'category' => 'Tasks', 'severity' => 'info'],
+];
+
+function getActionInfo(string $action): array
+{
+    return ACTIVITY_REGISTRY[$action] ?? [
+        'label' => ucfirst(str_replace('_', ' ', $action)),
+        'category' => 'Other',
+        'severity' => 'info',
+    ];
+}
+
+function describeActivity(array $row): string
+{
+    $action = $row['Action'] ?? '';
+    $userName = $row['Full_Name'] ?? 'System';
+    $clientName = $row['Customer_Name'] ?? 'Account';
+
+    return match ($action) {
+        'payment_recorded' => "{$userName} recorded a payment on {$clientName}'s account.",
+        'payment_voided' => "{$userName} voided a payment on {$clientName}'s account.",
+        'promise_recorded' => "{$userName} recorded a promise to pay for {$clientName}.",
+        'message_sent' => "{$userName} sent a message to {$clientName}.",
+        'task_completed' => "{$userName} completed the task for {$clientName}.",
+        'task_started' => "{$userName} started working on {$clientName}'s task.",
+        'login_success' => "{$userName} logged in successfully.",
+        'logout' => "{$userName} logged out.",
+        'login_failed' => "A login failed for email: " . ($row['Description'] ?? ''),
+        // Company-level events already carry a complete sentence in Description.
+        'company_activated' => (string)($row['Description'] ?: 'Company reactivated by the platform administrator.'),
+        'company_deactivated' => (string)($row['Description'] ?: 'Company paused by the platform administrator.'),
+        'company_created' => (string)($row['Description'] ?: 'Company registered by the platform administrator.'),
+        'organization_created' => (string)($row['Description'] ?: 'Company registered by the platform administrator.'),
+        'company_viewed' => "{$userName} opened a company from the platform portfolio.",
+        'risk_score_calculated' => "{$userName} recalculated the risk score for {$clientName}.",
+        'scores_recalculated' => "{$userName} recalculated scores across the portfolio.",
+        // Platform-level events carry no account, so their own description is
+        // already the clearest sentence - do not wrap it in the account template.
+        default => (!empty($row['Description']) && empty($row['Account_ID']))
+            ? "{$userName}: {$row['Description']}"
+            : "{$userName} performed {$action} on {$clientName}.",
+    };
+}
+
+==============================================================================
+FILE: public/activity_log.php
+381 lines - Activity log: platform-wide for super admin, company-scoped for staff
+==============================================================================
+
+<?php
+/**
+ * Activity log — the audit trail every action writes to.
+ *
+ * Two scopes:
+ *   - platform owner (super admin): EVERY company, filterable and paged, so they
+ *     can see each step taken across the system and work out what went wrong.
+ *   - company staff: their own company only.
+ *
+ * Labels, categories and severity come from includes/activity_actions.php.
+ */
+
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/activity_actions.php';
+require_once __DIR__ . '/../includes/theme.php';
+require_once __DIR__ . '/../includes/cora_navigation.php';
+
+requireRole(ROLE_ADMIN);
+
+$isSuper = currentRole() === ROLE_SUPER_ADMIN;
+if (!$isSuper) {
+    requireCompanyScope();
+}
+
+$pdo      = getDbConnection($config);
+$orgId    = currentOrganizationId();
+$userRole = currentRole();
+$userName = $_SESSION['full_name'] ?? 'Staff Member';
+
+/* ---------- filter vocabulary ---------- */
+
+$actions    = [];
+$categories = [];
+foreach (ACTIVITY_REGISTRY as $key => $meta) {
+    $actions[$key] = $meta['label'];
+    $categories[$meta['category']] = true;
+}
+$categories = array_keys($categories);
+sort($categories);
+
+/* ---------- read + validate filters ---------- */
+
+$companyFilter  = $isSuper ? trim((string)($_GET['company'] ?? '')) : '';
+$actionFilter   = trim((string)($_GET['action'] ?? ''));
+$categoryFilter = trim((string)($_GET['category'] ?? ''));
+$search         = trim((string)($_GET['q'] ?? ''));
+$fromFilter     = trim((string)($_GET['from'] ?? ''));
+$toFilter       = trim((string)($_GET['to'] ?? ''));
+$page           = max(1, (int)($_GET['page'] ?? 1));
+$perPage        = 100;
+
+if ($actionFilter !== '' && !isset(ACTIVITY_REGISTRY[$actionFilter])
+    && !preg_match('/^[a-z0-9_]{1,100}$/', $actionFilter)) {
+    $actionFilter = '';
+}
+if ($categoryFilter !== '' && !in_array($categoryFilter, $categories, true)) {
+    $categoryFilter = '';
+}
+$isDate = fn(string $d): bool => (bool)preg_match('/^\d{4}-\d{2}-\d{2}$/', $d);
+if (!$isDate($fromFilter)) { $fromFilter = ''; }
+if (!$isDate($toFilter))   { $toFilter = ''; }
+
+$companies = [];
+if ($isSuper) {
+    $companies = $pdo->query("SELECT Organization_ID, Organization_Name FROM ORGANIZATION
+                              ORDER BY Organization_Name")->fetchAll();
+    if ($companyFilter !== '' && !in_array($companyFilter, array_column($companies, 'Organization_ID'), true)) {
+        $companyFilter = '';
+    }
+}
+
+/* ---------- build the query ---------- */
+
+$where  = [];
+$params = [];
+
+if ($isSuper) {
+    if ($companyFilter !== '') {
+        $where[]  = 'l.Organization_ID = ?';
+        $params[] = $companyFilter;
+    }
+} else {
+    $where[]  = 'l.Organization_ID = ?';
+    $params[] = $orgId;
+}
+
+if ($actionFilter !== '') {
+    $where[]  = 'l.Action = ?';
+    $params[] = $actionFilter;
+}
+
+if ($categoryFilter !== '') {
+    $inCategory = [];
+    $outsideAll = [];
+    foreach (ACTIVITY_REGISTRY as $key => $meta) {
+        if ($meta['category'] === $categoryFilter) {
+            $inCategory[] = $key;
+        }
+    }
+    $outsideAll = array_keys(ACTIVITY_REGISTRY);
+
+    if ($inCategory) {
+        $where[] = 'l.Action IN (' . implode(',', array_fill(0, count($inCategory), '?')) . ')';
+        $params  = array_merge($params, $inCategory);
+    } else {
+        // "Other" = anything the registry does not know about.
+        $where[] = 'l.Action NOT IN (' . implode(',', array_fill(0, count($outsideAll), '?')) . ')';
+        $params  = array_merge($params, $outsideAll);
+    }
+}
+
+if ($search !== '') {
+    $where[] = '(l.Description LIKE ? OR l.Action LIKE ? OR u.Full_Name LIKE ? OR u.Email LIKE ?)';
+    $like    = '%' . $search . '%';
+    $params  = array_merge($params, [$like, $like, $like, $like]);
+}
+
+if ($fromFilter !== '') {
+    $where[]  = 'l.Timestamp >= ?';
+    $params[] = $fromFilter . ' 00:00:00';
+}
+if ($toFilter !== '') {
+    $where[]  = 'l.Timestamp <= ?';
+    $params[] = $toFilter . ' 23:59:59';
+}
+
+$whereSql = $where ? 'WHERE ' . implode(' AND ', $where) : '';
+
+$fromClause = "
+    FROM ACTIVITY_LOG l
+    LEFT JOIN `USER` u         ON l.User_ID = u.User_ID
+    LEFT JOIN ORGANIZATION o   ON l.Organization_ID = o.Organization_ID
+    LEFT JOIN ACCOUNT a        ON l.Account_ID = a.Account_ID
+    LEFT JOIN CUSTOMER c       ON a.Customer_ID = c.Customer_ID
+    {$whereSql}
+";
+
+$countStmt = $pdo->prepare("SELECT COUNT(*) " . $fromClause);
+$countStmt->execute($params);
+$total = (int)$countStmt->fetchColumn();
+
+$pages = max(1, (int)ceil($total / $perPage));
+$page  = min($page, $pages);
+$offset = ($page - 1) * $perPage;
+
+$sql = "SELECT l.Log_ID, l.Organization_ID, l.Action, l.Description, l.Timestamp, l.IP_Address,
+               u.Full_Name, u.Email, o.Organization_Name, c.Full_Name AS Customer_Name
+        {$fromClause}
+        ORDER BY l.Timestamp DESC, l.Log_ID DESC
+        LIMIT {$perPage} OFFSET {$offset}";
+
+$stmt = $pdo->prepare($sql);
+$stmt->execute($params);
+$rows = $stmt->fetchAll();
+
+/* ---------- links that keep the current filters ---------- */
+
+$filterState = [
+    'company'  => $companyFilter,
+    'category' => $categoryFilter,
+    'action'   => $actionFilter,
+    'q'        => $search,
+    'from'     => $fromFilter,
+    'to'       => $toFilter,
+];
+
+$pageUrl = function (array $overrides = []) use ($filterState): string {
+    $merged = array_merge($filterState, $overrides);
+    $merged = array_filter($merged, fn($v) => $v !== '' && $v !== null && $v !== 0);
+    return 'activity_log.php' . ($merged ? '?' . http_build_query($merged) : '');
+};
+
+$severityClass = [
+    'important' => 'bg-red-100 text-red-700',
+    'notice'    => 'bg-orange-100 text-orange-700',
+    'info'      => 'bg-sky-100 text-sky-700',
+];
+
+$firstOnPage = $total === 0 ? 0 : $offset + 1;
+$lastOnPage  = min($offset + $perPage, $total);
+
+$title    = $isSuper ? 'System log' : 'Activity log';
+$subtitle = $isSuper
+    ? 'Every recorded step across every company — sign-ins, staff changes, imports, payments, scoring and platform actions.'
+    : 'Who did what, when. Everything recorded in this company.';
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?= htmlspecialchars($title) ?> - CORA</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <?php renderCoraTheme(); ?>
+</head>
+<body class="min-h-screen p-6 flex items-start justify-center relative overflow-x-hidden">
+
+    <?php renderCoraBackground(); ?>
+
+    <div class="w-[1400px] mx-auto space-y-6 z-10">
+
+        <?php renderCoraHeader($userRole, $userName); ?>
+
+        <div class="glass-card p-6 rounded-3xl flex items-start justify-between flex-wrap gap-4">
+            <div>
+                <h1 class="text-2xl font-bold text-slate-950 tracking-tight"><?= htmlspecialchars($title) ?></h1>
+                <p class="text-xs text-orange-600 font-medium mt-1 max-w-3xl"><?= htmlspecialchars($subtitle) ?></p>
+            </div>
+            <div class="text-right">
+                <p class="text-2xl font-bold text-slate-950"><?= number_format($total) ?></p>
+                <p class="text-[10px] font-bold uppercase tracking-widest text-orange-600">
+                    event<?= $total === 1 ? '' : 's' ?><?= $isSuper ? ' across all companies' : '' ?>
+                </p>
+            </div>
+        </div>
+
+        <div class="glass-card p-6 rounded-3xl">
+            <form method="GET" class="grid grid-cols-1 md:grid-cols-6 gap-4 items-end">
+                <?php if ($isSuper): ?>
+                <div class="md:col-span-2">
+                    <label for="company" class="text-xs font-bold text-slate-700">Company</label>
+                    <select id="company" name="company" class="glass-pill w-full text-xs rounded-xl px-3 py-2.5 mt-1 outline-none shadow-inner">
+                        <option value="">All companies</option>
+                        <?php foreach ($companies as $co): ?>
+                            <option value="<?= htmlspecialchars($co['Organization_ID']) ?>"
+                                <?= $co['Organization_ID'] === $companyFilter ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($co['Organization_Name']) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+                <?php endif; ?>
+
+                <div class="<?= $isSuper ? '' : 'md:col-span-2' ?>">
+                    <label for="category" class="text-xs font-bold text-slate-700">Category</label>
+                    <select id="category" name="category" class="glass-pill w-full text-xs rounded-xl px-3 py-2.5 mt-1 outline-none shadow-inner">
+                        <option value="">All categories</option>
+                        <?php foreach ($categories as $cat): ?>
+                            <option value="<?= htmlspecialchars($cat) ?>" <?= $cat === $categoryFilter ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($cat) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+
+                <div>
+                    <label for="action" class="text-xs font-bold text-slate-700">Action</label>
+                    <select id="action" name="action" class="glass-pill w-full text-xs rounded-xl px-3 py-2.5 mt-1 outline-none shadow-inner">
+                        <option value="">All actions</option>
+                        <?php foreach ($actions as $key => $label): ?>
+                            <option value="<?= htmlspecialchars($key) ?>" <?= $key === $actionFilter ? 'selected' : '' ?>>
+                                <?= htmlspecialchars($label) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+
+                <div>
+                    <label for="q" class="text-xs font-bold text-slate-700">Search</label>
+                    <input id="q" name="q" value="<?= htmlspecialchars($search) ?>"
+                           placeholder="who, what, detail…"
+                           class="glass-pill w-full text-xs rounded-xl px-3 py-2.5 mt-1 outline-none shadow-inner">
+                </div>
+
+                <div>
+                    <label for="from" class="text-xs font-bold text-slate-700">From</label>
+                    <input type="date" id="from" name="from" value="<?= htmlspecialchars($fromFilter) ?>"
+                           class="glass-pill w-full text-xs rounded-xl px-3 py-2.5 mt-1 outline-none shadow-inner">
+                </div>
+
+                <div>
+                    <label for="to" class="text-xs font-bold text-slate-700">To</label>
+                    <input type="date" id="to" name="to" value="<?= htmlspecialchars($toFilter) ?>"
+                           class="glass-pill w-full text-xs rounded-xl px-3 py-2.5 mt-1 outline-none shadow-inner">
+                </div>
+
+                <div class="flex space-x-2 md:col-span-6">
+                    <button type="submit" class="orange-gradient text-white px-5 py-2.5 rounded-xl font-bold text-xs shadow-md hover:opacity-95">
+                        Apply filters
+                    </button>
+                    <a href="activity_log.php" class="glass-pill px-4 py-2.5 rounded-xl text-slate-700 font-bold text-xs hover:bg-white shadow-sm">
+                        Reset
+                    </a>
+                    <span class="text-[11px] font-semibold text-slate-500 self-center ml-2">
+                        Showing <?= number_format($firstOnPage) ?>–<?= number_format($lastOnPage) ?> of <?= number_format($total) ?>
+                        · page <?= $page ?> of <?= $pages ?>
+                    </span>
+                </div>
+            </form>
+        </div>
+
+        <div class="glass-card p-6 rounded-3xl space-y-4">
+            <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                    <thead>
+                        <tr class="text-xs text-orange-600 font-bold uppercase tracking-wider border-b border-orange-200/60">
+                            <th class="pb-3 whitespace-nowrap pr-4">When</th>
+                            <?php if ($isSuper): ?><th class="pb-3 whitespace-nowrap pr-4">Company</th><?php endif; ?>
+                            <th class="pb-3 whitespace-nowrap pr-4">Category</th>
+                            <th class="pb-3 whitespace-nowrap pr-4">Action</th>
+                            <th class="pb-3 whitespace-nowrap pr-4">Who</th>
+                            <th class="pb-3 whitespace-nowrap pr-4">Account</th>
+                            <?php if ($isSuper): ?><th class="pb-3 whitespace-nowrap pr-6">IP</th><?php endif; ?>
+                            <th class="pb-3">Detail</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-orange-100 text-xs font-semibold text-slate-800">
+                        <?php foreach ($rows as $r):
+                            $info = getActionInfo($r['Action']);
+                            $sev  = $severityClass[$info['severity']] ?? $severityClass['info'];
+                        ?>
+                        <tr>
+                            <td class="py-3 whitespace-nowrap"><?= date('d M Y H:i:s', strtotime($r['Timestamp'])) ?></td>
+                            <?php if ($isSuper): ?>
+                                <td class="text-[11px] pr-4"><?= htmlspecialchars($r['Organization_Name'] ?? '—') ?></td>
+                            <?php endif; ?>
+                            <td class="text-[11px] text-slate-500 whitespace-nowrap"><?= htmlspecialchars($info['category']) ?></td>
+                            <td class="whitespace-nowrap">
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold <?= $sev ?>">
+                                    <?= htmlspecialchars($info['label']) ?>
+                                </span>
+                            </td>
+                            <td>
+                                <?= htmlspecialchars($r['Full_Name'] ?? 'System') ?>
+                                <?php if ($isSuper && !empty($r['Email'])): ?>
+                                    <span class="block text-[10px] font-medium text-slate-500"><?= htmlspecialchars($r['Email']) ?></span>
+                                <?php endif; ?>
+                            </td>
+                            <td><?= htmlspecialchars($r['Customer_Name'] ?? '—') ?></td>
+                            <?php if ($isSuper): ?>
+                                <td class="text-[10px] text-slate-500 whitespace-nowrap pr-6"><?= htmlspecialchars($r['IP_Address'] ?? '—') ?></td>
+                            <?php endif; ?>
+                            <td class="text-[11px] text-slate-600 max-w-[420px] truncate pl-3"
+                                title="<?= htmlspecialchars(($r['Description'] ?? '') . ' · ' . $r['Action']) ?>">
+                                <?= htmlspecialchars(describeActivity($r)) ?>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                        <?php if (empty($rows)): ?>
+                        <tr>
+                            <td colspan="<?= $isSuper ? 8 : 6 ?>" class="text-center py-8 text-slate-500 font-medium">
+                                No activity matches these filters.
+                            </td>
+                        </tr>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+
+            <?php if ($pages > 1): ?>
+            <div class="flex items-center justify-between pt-2">
+                <?php if ($page > 1): ?>
+                    <a href="<?= htmlspecialchars($pageUrl(['page' => $page - 1])) ?>"
+                       class="glass-pill px-4 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-white">
+                        ← Newer
+                    </a>
+                <?php else: ?>
+                    <span class="text-[11px] font-semibold text-slate-400">Newest events</span>
+                <?php endif; ?>
+
+                <span class="text-[11px] font-semibold text-slate-500">Page <?= $page ?> of <?= $pages ?></span>
+
+                <?php if ($page < $pages): ?>
+                    <a href="<?= htmlspecialchars($pageUrl(['page' => $page + 1])) ?>"
+                       class="glass-pill px-4 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-white">
+                        Older →
+                    </a>
+                <?php else: ?>
+                    <span class="text-[11px] font-semibold text-slate-400">Oldest events</span>
+                <?php endif; ?>
+            </div>
+            <?php endif; ?>
+        </div>
+
+    </div>
+
+</body>
+</html>
+
+==============================================================================
+FILE: includes/messaging.php
+185 lines - SMS normalisation (now delegates to includes/phone.php)
+==============================================================================
+
+<?php
+/**
+ * Messaging functions: normalization, templating, segment counting, and provider integration.
+ */
+
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/messaging.php';
+require_once __DIR__ . '/phone.php';
+require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/risk_save.php';
+
+/**
+ * Normalise a phone number to E.164 (Uganda default: +256...)
+ */
+function normalizePhoneNumber(string $phone): string
+{
+    // Remove all spaces, dashes, parentheses
+    $phone = preg_replace('/[^\d+]/', '', $phone);
+
+    // If starts with 07..., convert to +2567...
+    if (preg_match('/^0(7\d{8})$/', $phone, $matches)) {
+        return '+256' . $matches[1];
+    }
+
+    // If starts with 256..., add +
+    if (preg_match('/^(256\d{9})$/', $phone)) {
+        return '+' . $phone;
+    }
+
+    // If already has +, return as is if valid
+    if (str_starts_with($phone, '+')) {
+        return $phone;
+    }
+
+    // Fallback: return cleaned
+    return $phone;
+}
+
+/**
+ * Strict Ugandan mobile normaliser used by imports.
+ *
+ * Accepts 0771234567, 771234567, 256771234567 and +256771234567 (spaces,
+ * dashes and brackets allowed) and returns +256771234567. Returns null when
+ * the value is not a recognisable Ugandan number, so callers can keep the raw
+ * text instead of inventing one.
+ */
+function normalizeUgandaPhone(string $raw): ?string
+{
+    // Single source of truth: includes/phone.php holds the Uganda rules.
+    return normalizeUgandaPhoneStrict($raw);
+}
+
+/**
+ * Calculate SMS segments and character counts
+ */
+function calculateSmsSegments(string $message): array
+{
+    $length = mb_strlen($message, 'UTF-8');
+
+    // Check for GSM 7-bit vs UCS-2 (simplified: check for non-ASCII)
+    $isGsm = mb_check_encoding($message, 'ASCII');
+
+    if ($isGsm) {
+        $singleLimit = 160;
+        $multiLimit  = 153;
+    } else {
+        $singleLimit = 70;
+        $multiLimit  = 67;
+    }
+
+    if ($length <= $singleLimit) {
+        $segments = 1;
+    } else {
+        $segments = (int)ceil($length / $multiLimit);
+    }
+
+    return [
+        'length'   => $length,
+        'segments' => $segments,
+        'encoding' => $isGsm ? 'GSM-7' : 'UCS-2'
+    ];
+}
+
+/**
+ * Check messaging constraints (frequency cap & quiet hours)
+ */
+function checkMessagingConstraints(PDO $db, string $accountId): array
+{
+    global $config;
+    $constraints = $config['messaging']['constraints'] ?? [];
+
+    // 1. Quiet hours check
+    $currentHour = (int)date('G');
+    $start = $constraints['quiet_hours_start'] ?? 22;
+    $end   = $constraints['quiet_hours_end'] ?? 7;
+
+    if ($currentHour >= $start || $currentHour < $end) {
+        return ['allowed' => false, 'reason' => 'Quiet hours active (' . $start . ':00 - ' . $end . ':00)'];
+    }
+
+    // 2. Frequency cap (Max messages in past 7 days)
+    $maxMsg = $constraints['max_messages_per_7_days'] ?? 5;
+    $stmt = $db->prepare("
+        SELECT COUNT(*) FROM message
+        WHERE account_id = ? AND sent_date >= DATE_SUB(NOW(), INTERVAL 7 DAY) AND delivery_status = 'sent'
+    ");
+    $stmt->execute([$accountId]);
+    $count = $stmt->fetchColumn();
+
+    if ($count >= $maxMsg) {
+        return ['allowed' => false, 'reason' => 'Frequency cap reached (' . $maxMsg . ' messages in past 7 days)'];
+    }
+
+    return ['allowed' => true];
+}
+
+/**
+ * Send SMS via configured provider (Africa's Talking mock/live)
+ */
+function sendSms(PDO $db, string $accountId, string $phone, string $message, ?string $userId = null): array
+{
+    $normalizedPhone = normalizePhoneNumber($phone);
+    $check = checkMessagingConstraints($db, $accountId);
+
+    if (!$check['allowed']) {
+        // Log blocked attempt, then report it.
+        logMessage($db, $accountId, $normalizedPhone, $message, 'blocked', $userId, $check['reason']);
+        return ['success' => false, 'error' => $check['reason']];
+    }
+
+    $segmentInfo = calculateSmsSegments($message);
+
+    // Provider integration point: replace with the Africa's Talking call.
+    // The mock reports success so the workflow can be exercised end to end.
+    $success = true;
+    $error = null;
+
+    $status = $success ? 'sent' : 'failed';
+    logMessage($db, $accountId, $normalizedPhone, $message, $status, $userId, $error, $segmentInfo['segments']);
+
+    if ($success) {
+        // A contact attempt changes the risk inputs, so rescore the account.
+        require_once __DIR__ . '/risk_events.php';
+        handleAccountEvent($db, $accountId, currentOrganizationId(), 'attempt_logged', $userId);
+    }
+
+    return [
+        'success'  => $success,
+        'segments' => $segmentInfo['segments'],
+        'error'    => $error
+    ];
+}
+
+function logMessage(PDO $db, string $accountId, string $phone, string $body, string $status, ?string $userId, ?string $error = null, int $segments = 1): void
+{
+    $msgId = generateUUID();
+    $orgId = currentOrganizationId();
+
+    // Fall back to the account's organization (cron / CLI contexts have no session).
+    if ($orgId === '') {
+        $orgStmt = $db->prepare("
+            SELECT c.Organization_ID FROM account a
+            JOIN customer c ON a.Customer_ID = c.Customer_ID
+            WHERE a.Account_ID = ?
+        ");
+        $orgStmt->execute([$accountId]);
+        $orgId = (string)($orgStmt->fetchColumn() ?: '');
+    }
+
+    if ($orgId === '') {
+        throw new RuntimeException('Cannot log a message without an organization.');
+    }
+
+    $stmt = $db->prepare("
+        INSERT INTO message (
+            Message_ID, Organization_ID, Account_ID, User_ID,
+            Customer_Phone, Channel, Direction, Body,
+            Delivery_Status, Segments, Provider, Error_Message, Sent_Date
+        ) VALUES (?, ?, ?, ?, ?, 'sms', 'outbound', ?, ?, ?, 'africas_talking', ?, NOW())
+    ");
+    $stmt->execute([
+        $msgId, $orgId, $accountId, $userId,
+        $phone, $body, $status, $segments, $error
+    ]);
+}
+
+==============================================================================
+FILE: public/switch_org.php
+55 lines - Platform owner opening a company (writes the company_viewed trail)
+==============================================================================
+
+<?php
+/**
+ * Switch the active company for a super admin.
+ *
+ * Only POST, CSRF-protected, and only for accounts holding the super_admin
+ * role. Regular staff are pinned to their own organization.
+ */
+
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/activity.php';
+
+requireRole(ROLE_SUPER_ADMIN);
+
+$orgId = trim($_POST['organization_id'] ?? '');
+$next  = $_POST['next'] ?? 'dashboard.php';
+
+if (!csrfValidateToken($_POST['csrf_token'] ?? '')) {
+    $_SESSION['flash_error'] = 'Invalid request token. Please try again.';
+    header('Location: organizations.php');
+    exit;
+}
+
+if (!in_array($next, ['dashboard.php', 'dashboard.php?scope=company', 'organizations.php', 'accounts.php', 'ranked_accounts.php'], true)) {
+    $next = 'dashboard.php';
+}
+
+$pdo = getDbConnection($config);
+$stmt = $pdo->prepare("SELECT Organization_ID, Organization_Name, Is_Active FROM ORGANIZATION WHERE Organization_ID = ?");
+$stmt->execute([$orgId]);
+$org = $stmt->fetch();
+
+if (!$org || (int)$org['Is_Active'] !== 1) {
+    $_SESSION['flash_error'] = 'That company is not available.';
+    header('Location: organizations.php');
+    exit;
+}
+
+$_SESSION['organization_id']   = $org['Organization_ID'];
+$_SESSION['organization_name'] = $org['Organization_Name'];
+$_SESSION['cora_company_view'] = true;
+
+// Platform-owner accountability: record every company they open so the audit
+// trail shows the context in which later actions were taken.
+logActivity(
+    $pdo,
+    $org['Organization_ID'],
+    $_SESSION['user_id'] ?? null,
+    null,
+    'company_viewed',
+    'Platform owner opened ' . $org['Organization_Name'] . ' from the portfolio'
+);
+
+header('Location: ' . $next);
+exit;
+
+==============================================================================
+FILE: public/customer_add.php
+139 lines - Customer creation with server-side phone validation
+==============================================================================
+
+<?php
+/**
+ * Add customer page with CORA Aurex styling.
+ */
+
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/phone.php';
+require_once __DIR__ . '/../models/Customer.php';
+require_once __DIR__ . '/../includes/theme.php';
+require_once __DIR__ . '/../includes/cora_navigation.php';
+
+requireLogin();
+requireCompanyScope();
+
+$userRole = currentRole();
+$userName = $_SESSION['full_name'] ?? 'Staff Member';
+
+$error = '';
+$fullName = '';
+$phone = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $isAjax = ($_POST['ajax'] ?? '') === '1';
+
+    $fail = function (string $message) use ($isAjax, &$error): void {
+        if ($isAjax) {
+            header('Content-Type: application/json');
+            echo json_encode(['ok' => false, 'error' => $message]);
+            exit;
+        }
+        $error = $message;
+    };
+
+    $token = $_POST['csrf_token'] ?? '';
+    if (!csrfValidateToken($token)) {
+        $fail('Invalid request');
+    } else {
+        $fullName = trim($_POST['full_name'] ?? '');
+        $phone    = trim($_POST['phone'] ?? '');
+        $phoneE164 = normalizeUgandaPhoneStrict($phone);
+
+        if ($fullName === '' || $phone === '') {
+            $fail('Name and phone are required');
+        } elseif (mb_strlen($fullName) > 150) {
+            $fail('Name must not exceed 150 characters');
+        } elseif ($phoneE164 === null) {
+            $fail(UGANDA_PHONE_HINT);
+        } else {
+            $pdo = getDbConnection($config);
+            $orgId = currentOrganizationId();
+            $newId = customerCreate($pdo, $orgId, $fullName, $phoneE164);
+
+            if ($isAjax) {
+                header('Content-Type: application/json');
+                echo json_encode([
+                    'ok'   => true,
+                    'id'   => $newId,
+                    'name' => $fullName,
+                    'url'  => 'customer_view.php?id=' . urlencode($newId),
+                ]);
+                exit;
+            }
+
+            header('Location: customer_view.php?id=' . urlencode($newId));
+            exit;
+        }
+    }
+}
+
+$csrfToken = csrfGenerateToken();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Add Customer - CORA</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <?php renderCoraTheme(); ?>
+</head>
+<body class="min-h-screen p-6 flex items-center justify-center relative overflow-x-hidden">
+
+    <!-- Background Floating Rings & Gradient -->
+    <div class="fixed inset-0 z-[-2] h-screen w-screen bg-gradient-to-br from-orange-50/70 via-white to-sky-50/30 pointer-events-none overflow-hidden">
+        <div class="absolute -top-20 -left-20 w-96 h-96 rounded-full border-[35px] border-orange-500/15 pointer-events-none animate-float-1"></div>
+        <div class="absolute top-1/3 -right-24 w-[450px] h-[450px] rounded-full border-[40px] border-orange-400/12 pointer-events-none animate-float-2"></div>
+        <div class="absolute -bottom-32 left-1/4 w-80 h-80 rounded-full border-[30px] border-sky-400/10 pointer-events-none animate-float-1"></div>
+    </div>
+
+    <div class="w-[1400px] mx-auto space-y-6 z-10">
+
+        <!-- Top Navigation Header Component -->
+        <?php renderCoraHeader($userRole, $userName); ?>
+
+        <!-- Page Header -->
+        <div class="glass-card p-6 rounded-3xl">
+            <h1 class="text-2xl font-bold text-slate-950 tracking-tight">Register New Customer</h1>
+            <p class="text-xs text-orange-600 font-medium mt-1">Add a new client profile into the organization registry</p>
+        </div>
+
+        <?php if ($error): ?>
+            <div class="glass-card p-4 rounded-2xl text-red-700 bg-red-50 font-bold text-xs"><?= htmlspecialchars($error) ?></div>
+        <?php endif; ?>
+
+        <!-- Form Card -->
+        <div class="glass-card p-8 rounded-3xl space-y-6 max-w-xl mx-auto">
+            <form method="POST" class="space-y-5">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
+
+                <div>
+                    <label for="full_name" class="text-xs font-bold text-slate-700">Full Name</label>
+                    <input type="text" id="full_name" name="full_name" value="<?= htmlspecialchars($fullName) ?>" required class="glass-pill w-full text-xs rounded-xl px-4 py-3 mt-1 outline-none shadow-inner font-bold text-slate-900" placeholder="e.g. John Doe">
+                </div>
+
+                <div>
+                    <label for="phone" class="text-xs font-bold text-slate-700">Phone Number</label>
+                    <input type="text" id="phone" name="phone" value="<?= htmlspecialchars($phone) ?>" required
+                           maxlength="<?= UGANDA_PHONE_MAX_CHARS ?>" inputmode="tel" autocomplete="tel"
+                           pattern="[+0-9][0-9()\s.\-]{7,18}"
+                           title="<?= htmlspecialchars(UGANDA_PHONE_HINT) ?>"
+                           class="glass-pill w-full text-xs rounded-xl px-4 py-3 mt-1 outline-none shadow-inner font-bold text-slate-900"
+                           placeholder="e.g. 0772 123 456">
+                    <p class="text-[10px] font-semibold text-slate-500 mt-1.5"><?= htmlspecialchars(UGANDA_PHONE_HINT) ?></p>
+                </div>
+
+                <div class="flex space-x-3 pt-4">
+                    <button type="submit" class="orange-gradient text-white flex-1 py-3 rounded-xl font-bold text-xs shadow-md hover:opacity-95 transition">Save Customer</button>
+                    <a href="customers.php" class="glass-pill px-6 py-3 rounded-xl text-slate-700 font-bold text-xs hover:bg-white shadow-sm text-center">Cancel</a>
+                </div>
+            </form>
+        </div>
+
+    </div>
+
+</body>
+</html>
+
+==============================================================================
+FILE: includes/customer_modal.php
+166 lines - Quick-add customer dialog
+==============================================================================
+
+<?php
+/**
+ * Add-customer dialog.
+ *
+ * Pages render this once (renderCustomerModal()) and mark any link to
+ * customer_add.php with data-customer-modal. The dialog posts to
+ * customer_add.php over fetch with ajax=1 and gets JSON back, so the list page
+ * never navigates away. Without JavaScript the link still opens the old page.
+ */
+
+require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/phone.php';
+
+function renderCustomerModal(): void
+{
+    static $rendered = false;
+    if ($rendered) {
+        return;
+    }
+    $rendered = true;
+
+    if (empty($_SESSION['user_id'])) {
+        return;
+    }
+
+    $csrfToken = csrfGenerateToken();
+    ?>
+    <div class="cora-modal" id="coraCustomerModal" hidden>
+        <div class="cora-modal-backdrop" data-customer-modal-close></div>
+        <div class="cora-modal-card glass-card" role="dialog" aria-modal="true" aria-labelledby="coraCustomerModalTitle">
+            <div class="cora-modal-head">
+                <div>
+                    <h2 class="cora-modal-title" id="coraCustomerModalTitle">Register new customer</h2>
+                    <p class="cora-modal-sub">Add a client profile to your company registry.</p>
+                </div>
+                <button type="button" class="cora-modal-close glass-pill" data-customer-modal-close aria-label="Close dialog">
+                    <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                </button>
+            </div>
+
+            <form id="coraCustomerForm" class="cora-modal-form" novalidate>
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
+                <input type="hidden" name="ajax" value="1">
+
+                <div class="cora-field">
+                    <label for="coraCustomerName">Full name</label>
+                    <input type="text" id="coraCustomerName" name="full_name" required maxlength="150"
+                           class="glass-pill" placeholder="e.g. John Doe" autocomplete="name">
+                </div>
+
+                <div class="cora-field">
+                    <label for="coraCustomerPhone">Phone number</label>
+                    <input type="text" id="coraCustomerPhone" name="phone" required
+                           maxlength="<?= UGANDA_PHONE_MAX_CHARS ?>" inputmode="tel" autocomplete="tel"
+                           pattern="[+0-9][0-9()\s.\-]{7,18}"
+                           title="<?= htmlspecialchars(UGANDA_PHONE_HINT) ?>"
+                           class="glass-pill" placeholder="e.g. 0772 123 456">
+                    <small class="cora-field-note"><?= htmlspecialchars(UGANDA_PHONE_HINT) ?></small>
+                </div>
+
+                <p class="cora-modal-error" id="coraCustomerError" role="alert" hidden></p>
+
+                <div class="cora-modal-actions">
+                    <button type="button" class="glass-pill cora-btn-ghost" data-customer-modal-close>Cancel</button>
+                    <button type="submit" class="orange-gradient cora-btn-primary" id="coraCustomerSubmit">Save customer</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script>
+    (function () {
+        var modal = document.getElementById('coraCustomerModal');
+        var form = document.getElementById('coraCustomerForm');
+        if (!modal || !form || modal.dataset.ready === '1') { return; }
+        modal.dataset.ready = '1';
+
+        var errorBox = document.getElementById('coraCustomerError');
+        var submitBtn = document.getElementById('coraCustomerSubmit');
+        var nameInput = document.getElementById('coraCustomerName');
+        var phoneInput = document.getElementById('coraCustomerPhone');
+        var lastFocus = null;
+
+        function setError(message) {
+            if (!message) {
+                errorBox.hidden = true;
+                errorBox.textContent = '';
+                return;
+            }
+            errorBox.textContent = message;
+            errorBox.hidden = false;
+        }
+
+        function open() {
+            lastFocus = document.activeElement;
+            setError('');
+            form.reset();
+            modal.hidden = false;
+            document.documentElement.style.overflow = 'hidden';
+            window.setTimeout(function () { if (nameInput) { nameInput.focus(); } }, 30);
+        }
+
+        function close() {
+            modal.hidden = true;
+            document.documentElement.style.overflow = '';
+            if (lastFocus && typeof lastFocus.focus === 'function') { lastFocus.focus(); }
+        }
+
+        document.addEventListener('click', function (event) {
+            var opener = event.target.closest('[data-customer-modal]');
+            if (opener) {
+                event.preventDefault();
+                open();
+                return;
+            }
+            if (event.target.closest('[data-customer-modal-close]')) {
+                event.preventDefault();
+                close();
+            }
+        });
+
+        document.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape' && !modal.hidden) { close(); }
+        });
+
+        form.addEventListener('submit', function (event) {
+            event.preventDefault();
+            setError('');
+
+            var fullName = nameInput.value.trim();
+            var phone = phoneInput.value.trim();
+            if (!fullName || !phone) {
+                setError('Name and phone are required.');
+                return;
+            }
+
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Saving…';
+
+            fetch('customer_add.php', {
+                method: 'POST',
+                body: new FormData(form),
+                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                credentials: 'same-origin'
+            })
+                .then(function (response) { return response.json(); })
+                .then(function (data) {
+                    if (!data || !data.ok) {
+                        setError((data && data.error) ? data.error : 'Could not save the customer.');
+                        return;
+                    }
+                    close();
+                    window.location.reload();
+                })
+                .catch(function () {
+                    setError('Network error — please try again.');
+                })
+                .then(function () {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = 'Save customer';
+                });
+        });
+    })();
+    </script>
+    <?php
+}
+
+==============================================================================
+FILE: includes/cora_navigation.php
+201 lines - Side navigation, incl. the super-admin System log entry
+==============================================================================
+
+<?php
+/**
+ * Shared side navigation.
+ *
+ * Visibility is driven by currentRole() (read from the session, which is filled
+ * from the database at login) — never by a caller-supplied argument alone.
+ *
+ * renderCoraHeader() is kept as the entry point so existing pages keep working;
+ * it now renders a fixed left rail instead of a top bar.
+ */
+
+require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/availability_modal.php';
+
+function renderCoraHeader(string $activeRole = '', string $userName = '', string $activeOrgName = ''): void
+{
+    renderCoraSidebar($activeRole, $userName, $activeOrgName);
+}
+
+function renderCoraSidebar(string $activeRole = '', string $userName = '', string $activeOrgName = ''): void
+{
+    $role     = currentRole();
+    $role     = $role !== '' ? $role : $activeRole;
+    $userName = $userName !== '' ? $userName : (string)($_SESSION['full_name'] ?? 'Staff Member');
+    $orgName  = $activeOrgName !== '' ? $activeOrgName : (string)($_SESSION['organization_name'] ?? '');
+    $currentPage = basename($_SERVER['PHP_SELF'] ?? '');
+
+    $isAdmin  = in_array($role, ADMIN_ROLES, true);
+    $isSuper  = $role === ROLE_SUPER_ADMIN;
+    // Super admins only get company pages after opening a company; otherwise
+    // the rail is the platform scope (portfolio + companies).
+    $inCompany = !$isSuper || !empty($_SESSION['cora_company_view']);
+
+    $roleLabel = ucwords(str_replace('_', ' ', $role));
+    $orgLine   = $isSuper
+        ? ($inCompany && $orgName !== '' ? $orgName : $roleLabel)
+        : ($orgName !== '' ? $orgName : $roleLabel);
+    $initial   = strtoupper(substr(trim($userName), 0, 1));
+    $initial   = $initial !== '' ? $initial : 'C';
+
+    $link = function (string $href, string $label, string $icon, array $pages, ?string $scopeKey = null) use ($currentPage): string {
+        $active = in_array($currentPage, $pages, true);
+        if ($active && $scopeKey !== null) {
+            // Payments has two scopes: the active company and the whole platform.
+            $active = (($_GET['scope'] ?? 'company') === $scopeKey);
+        }
+        $class  = 'cora-side-link' . ($active ? ' is-active orange-gradient' : '');
+        return sprintf(
+            '<a href="%s" class="%s"><i class="fa-solid %s" aria-hidden="true"></i><span>%s</span></a>',
+            htmlspecialchars($href),
+            $class,
+            htmlspecialchars($icon),
+            htmlspecialchars($label)
+        );
+    };
+
+    if ($inCompany) {
+        $groups = [
+            [
+                'label' => 'Workspace',
+                'links' => [
+                    $link('dashboard.php', 'Dashboard', 'fa-gauge-high', ['dashboard.php', 'index.php']),
+                    $link('customers.php', 'Customers', 'fa-users', ['customers.php', 'customer_add.php', 'customer_view.php']),
+                    $link('accounts.php', 'Accounts', 'fa-file-invoice-dollar', ['accounts.php', 'account_add.php', 'account_view.php']),
+                    $link('ranked_accounts.php', 'Ranked Accounts', 'fa-ranking-star', ['ranked_accounts.php']),
+                    $link('payments.php', 'Payments', 'fa-money-bill-transfer', ['payments.php', 'record_payment.php', 'payment_receipt.php'], $isSuper ? 'company' : null),
+                    $link('promises.php', 'Promises', 'fa-handshake', ['promises.php']),
+                    $link('my_tasks.php', 'My Tasks', 'fa-list-check', ['my_tasks.php']),
+                ],
+            ],
+        ];
+    } else {
+        // Platform scope: no company accounts, promises or ranked lists here.
+        $groups = [
+            [
+                'label' => 'Platform',
+                'links' => [
+                    $link('dashboard.php', 'Overview', 'fa-gauge-high', ['dashboard.php', 'index.php']),
+                    $link('payments.php?scope=all', 'Payments', 'fa-money-bill-transfer', ['payments.php'], 'all'),
+                    $link('organizations.php', 'Companies', 'fa-building', ['organizations.php']),
+                    $link('activity_log.php', 'System log', 'fa-clipboard-list', ['activity_log.php']),
+                ],
+            ],
+        ];
+    }
+
+    if ($isAdmin && $inCompany) {
+        $groups[] = [
+            'label' => 'Admin',
+            'links' => [
+                $link('import.php', 'Import', 'fa-file-import', ['import.php', 'import_mapping.php', 'import_preview.php', 'import_progress.php']),
+                $link('team.php', 'Team', 'fa-user-clock', ['team.php']),
+                $link('tasks.php', 'Task Board', 'fa-diagram-project', ['tasks.php']),
+                $link('officers.php', 'Staff', 'fa-user-tie', ['officers.php']),
+                $link('risk_settings.php', 'Risk Settings', 'fa-sliders', ['risk_settings.php']),
+                $link('activity_log.php', 'Activity', 'fa-clock-rotate-left', ['activity_log.php']),
+            ],
+        ];
+    }
+
+    if ($isSuper && $inCompany) {
+        $groups[] = [
+            'label' => 'Platform',
+            'links' => [
+                $link('dashboard.php?scope=companies', 'All companies', 'fa-arrow-left', ['__none__']),
+                $link('payments.php?scope=all', 'All payments', 'fa-money-bill-transfer', ['payments.php'], 'all'),
+                $link('organizations.php', 'Companies', 'fa-building', ['organizations.php']),
+                $link('activity_log.php', 'System log', 'fa-clipboard-list', ['activity_log.php']),
+            ],
+        ];
+    }
+    ?>
+    <script>document.documentElement.classList.add('cora-has-sidebar');</script>
+
+    <button type="button" id="coraSidebarToggle" class="cora-sidebar-toggle glass-pill" aria-label="Open navigation"
+            aria-controls="coraSidebar" aria-expanded="false">
+        <i class="fa-solid fa-bars" aria-hidden="true"></i>
+    </button>
+    <div id="coraSidebarScrim" class="cora-sidebar-scrim"></div>
+
+    <aside id="coraSidebar" class="cora-sidebar glass-card" aria-label="Main navigation">
+        <div class="cora-sidebar-brand">
+            <div class="cora-sidebar-logo orange-gradient">
+                <i class="fa-solid fa-shield-halved" aria-hidden="true"></i>
+            </div>
+            <div class="min-w-0">
+                <span class="cora-sidebar-name">CORA</span>
+                <span class="cora-sidebar-meta" title="<?= htmlspecialchars($orgLine) ?>"><?= htmlspecialchars($orgLine) ?></span>
+            </div>
+        </div>
+
+        <nav class="cora-sidebar-nav">
+            <?php foreach ($groups as $group): ?>
+                <span class="cora-side-group"><?= htmlspecialchars($group['label']) ?></span>
+                <?php foreach ($group['links'] as $linkHtml): ?>
+                    <?= $linkHtml ?>
+                <?php endforeach; ?>
+            <?php endforeach; ?>
+
+            <?php if (!$inCompany): ?>
+                <p style="margin:6px 14px 0;font-size:10.5px;line-height:1.55;font-weight:600;color:rgba(90,74,63,.72);">
+                    Open a company from the overview to see its accounts, ranked list, payments and promises.
+                </p>
+            <?php endif; ?>
+        </nav>
+
+        <?php if (currentRole() !== ROLE_SUPER_ADMIN): ?>
+        <?php
+        $availStatus = strtolower((string)($_SESSION['status'] ?? 'available'));
+        if (!in_array($availStatus, ['available', 'busy', 'paused'], true)) {
+            $availStatus = 'available';
+        }
+        ?>
+        <button type="button" class="cora-availability" data-availability-modal data-availability-current
+                data-current="<?= htmlspecialchars($availStatus) ?>"
+                title="Availability: <?= htmlspecialchars($availStatus) ?> — click to change">
+            <span class="cora-availability-dot is-<?= htmlspecialchars($availStatus) ?>" data-availability-dot aria-hidden="true"></span>
+            <span class="cora-availability-text">Availability: <strong data-availability-label><?= htmlspecialchars(coraAvailabilityLabel($availStatus)) ?></strong></span>
+            <i class="fa-solid fa-chevron-up" aria-hidden="true"></i>
+        </button>
+        <?php endif; ?>
+
+        <div class="cora-sidebar-foot">
+            <a href="profile.php" class="cora-sidebar-user" title="My account">
+                <span class="cora-sidebar-avatar orange-gradient"><?= htmlspecialchars($initial) ?></span>
+                <span class="min-w-0">
+                    <span class="cora-sidebar-username"><?= htmlspecialchars($userName) ?></span>
+                    <span class="cora-sidebar-userrole"><?= htmlspecialchars($isSuper ? 'Super admin' : $roleLabel) ?></span>
+                </span>
+            </a>
+            <a href="logout.php" class="cora-sidebar-logout" title="Sign out" aria-label="Sign out">
+                <i class="fa-solid fa-power-off" aria-hidden="true"></i>
+            </a>
+        </div>
+    </aside>
+
+    <script>
+    (function () {
+        var root = document.documentElement;
+        var btn = document.getElementById('coraSidebarToggle');
+        var scrim = document.getElementById('coraSidebarScrim');
+        function setOpen(open) {
+            root.classList.toggle('cora-sidebar-open', open);
+            if (btn) { btn.setAttribute('aria-expanded', open ? 'true' : 'false'); }
+        }
+        if (btn) {
+            btn.addEventListener('click', function () {
+                setOpen(!root.classList.contains('cora-sidebar-open'));
+            });
+        }
+        if (scrim) {
+            scrim.addEventListener('click', function () { setOpen(false); });
+        }
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') { setOpen(false); }
+        });
+    })();
+    </script>
+    <?php
+    renderAvailabilityModal();
+}
+
+==============================================================================
+FILE: public/login.php
+181 lines - Sign-in page: teal design and inline SVG field icons
+==============================================================================
+
+<?php
+/**
+ * CORA sign-in.
+ *
+ * Credentials only — there is no role picker. After a successful password
+ * check the role is read from the database and the user is sent to the page
+ * that role owns:
+ *   super_admin -> organizations.php
+ *   admin       -> dashboard.php
+ *   officer     -> my_tasks.php
+ */
+
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/theme.php';
+
+$db    = getDbConnection($config);
+$error = '';
+$email = '';
+
+// Reached after a session was ended because the company was paused.
+if (($_GET['company'] ?? '') === 'inactive') {
+    $error = 'This company is temporarily paused. Contact the platform administrator.';
+}
+
+// Already signed in? Go straight to the landing page for the stored role.
+if (isset($_SESSION['user_id']) && empty($_SESSION['must_change_password'])) {
+    header('Location: ' . landingPageForRole(currentRole()));
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $email = trim($_POST['email'] ?? '');
+
+    if (!csrfValidateToken($_POST['csrf_token'] ?? '')) {
+        $error = 'Your session expired. Please try again.';
+    } elseif ($email === '' || ($_POST['password'] ?? '') === '') {
+        $error = 'Enter your email and password.';
+    } else {
+        $user = loginUser($db, $email, $_POST['password'] ?? '');
+
+        if (!$user) {
+            // One message for every failure: no account enumeration.
+            $error = 'Incorrect email or password.';
+        } elseif (!empty($_SESSION['must_change_password'])) {
+            header('Location: profile.php?first=1');
+            exit;
+        } else {
+            header('Location: ' . landingPageForRole($user['Role_ID']));
+            exit;
+        }
+    }
+}
+
+$csrfToken = csrfGenerateToken();
+?>
+<!DOCTYPE html>
+<html lang="en" class="cora-auth">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CORA - Sign in</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <?php renderCoraTheme(coraAuthPaletteCss()); ?>
+</head>
+<body class="bg-white min-h-screen flex items-center justify-center p-4 relative overflow-hidden">
+
+    <div class="absolute inset-0 flex z-0">
+        <div class="w-[45%] cora-auth-brand relative overflow-hidden"></div>
+        <div class="w-[55%] cora-auth-backdrop-tint relative overflow-hidden"></div>
+    </div>
+
+    <div class="relative w-[960px] max-w-[95vw] min-h-[520px] rounded-2xl cora-auth-card overflow-hidden flex flex-col md:flex-row z-10">
+
+        <!-- Brand panel -->
+        <div class="md:w-[42%] cora-auth-brand relative flex flex-col justify-between p-10 overflow-hidden text-white">
+            <div>
+                <div class="w-14 h-14 rounded-2xl bg-white/20 flex items-center justify-center text-2xl shadow-lg">
+                    <i class="fa-solid fa-shield-halved"></i>
+                </div>
+                <h1 class="text-3xl font-bold tracking-tight mt-6">CORA</h1>
+                <p class="text-sm font-medium text-white/90 mt-2 leading-relaxed">
+                    Collection Optimization and Risk Assessment for microfinance portfolios.
+                </p>
+            </div>
+            <ul class="space-y-3 text-sm font-medium text-white/90 mt-8">
+                <li class="flex items-center space-x-3"><i class="fa-solid fa-chart-line w-4"></i><span>Risk-ranked collection queue</span></li>
+                <li class="flex items-center space-x-3"><i class="fa-solid fa-hand-holding-dollar w-4"></i><span>Payment ledger with audit trail</span></li>
+                <li class="flex items-center space-x-3"><i class="fa-solid fa-users w-4"></i><span>Per-company staff and workload</span></li>
+            </ul>
+            <p class="text-[11px] text-white/85 mt-8">Sign in with the account your administrator created for you.</p>
+        </div>
+
+        <!-- Form panel -->
+        <div class="md:w-[58%] cora-auth-form flex flex-col justify-center px-10 md:px-16 py-12">
+            <h2 class="text-2xl font-bold text-slate-950 tracking-tight">Sign in</h2>
+            <p class="text-xs text-slate-500 font-medium mt-1 mb-8">Your role and company are detected automatically from your account.</p>
+
+            <?php if ($error !== ''): ?>
+                <div class="mb-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-bold text-red-700" role="alert">
+                    <?= htmlspecialchars($error) ?>
+                </div>
+            <?php endif; ?>
+
+            <form method="POST" class="space-y-5" autocomplete="on">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken) ?>">
+
+                <div>
+                    <label for="email" class="text-xs font-bold text-slate-700">Email</label>
+                    <div class="relative mt-1">
+                        <span class="cora-field-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="2.75" y="4.75" width="18.5" height="14.5" rx="2.75"/>
+                                <path d="M3.6 7.4 12 13l8.4-5.6"/>
+                            </svg>
+                        </span>
+                        <input type="email" id="email" name="email" required autofocus
+                               value="<?= htmlspecialchars($email) ?>"
+                               class="glass-pill w-full text-sm rounded-xl pl-11 pr-4 py-3 outline-none focus:ring-2 focus:ring-orange-300"
+                               placeholder="you@company.com">
+                    </div>
+                </div>
+
+                <div>
+                    <label for="password" class="text-xs font-bold text-slate-700">Password</label>
+                    <div class="relative mt-1">
+                        <span class="cora-field-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="4" y="10.4" width="16" height="10.6" rx="2.75"/>
+                                <path d="M8 10.4V7.4a4 4 0 0 1 8 0v3"/>
+                                <circle cx="12" cy="15.7" r="1.3" fill="currentColor" stroke="none"/>
+                            </svg>
+                        </span>
+                        <input type="password" id="password" name="password" required
+                               class="glass-pill w-full text-sm rounded-xl pl-11 pr-12 py-3 outline-none focus:ring-2 focus:ring-orange-300"
+                               placeholder="Your password">
+                        <button type="button" id="pwToggle" onclick="togglePassword()" class="cora-field-toggle"
+                                aria-label="Show password" aria-pressed="false" title="Show password">
+                            <svg class="cora-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/>
+                                <circle cx="12" cy="12" r="3.2"/>
+                            </svg>
+                            <svg class="cora-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M3.2 3.2 20.8 20.8"/>
+                                <path d="M10.7 6.15A10.4 10.4 0 0 1 12 6.05c6 0 9.5 5.95 9.5 5.95a15.2 15.2 0 0 1-2.7 3.3"/>
+                                <path d="M6.6 7.9A15.4 15.4 0 0 0 2.5 12s3.5 5.95 9.5 5.95a9.7 9.7 0 0 0 3.3-.56"/>
+                                <path d="M9.85 9.85a3.2 3.2 0 0 0 4.3 4.3"/>
+                            </svg>
+                        </button>
+                    </div>
+                </div>
+
+                <button type="submit" class="orange-gradient w-full text-white py-3.5 rounded-xl font-bold text-sm shadow-md hover:opacity-95 transition">
+                    Sign in
+                </button>
+            </form>
+
+            <p class="text-[11px] text-slate-400 font-medium mt-8">
+                Lost access? Ask your company administrator to reset your password.
+            </p>
+        </div>
+    </div>
+
+<script>
+function togglePassword() {
+    const input = document.getElementById('password');
+    const btn   = document.getElementById('pwToggle');
+    const show  = input.type === 'password';
+
+    input.type = show ? 'text' : 'password';
+    btn.classList.toggle('is-visible', show);
+    btn.setAttribute('aria-pressed', show ? 'true' : 'false');
+    btn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    btn.setAttribute('title',      show ? 'Hide password' : 'Show password');
+    input.focus();
+}
+</script>
+</body>
+</html>
+
+==============================================================================
+FILE: includes/theme.php
+1417 lines - Design system: teal/mint palette shared by every role
+==============================================================================
+
+<?php
+/**
+ * Shared visual theme.
+ *
+ * Two visual systems live here:
+ *  - the original CORA orange/sky theme (officers, login, public pages)
+ *  - the "glassy" admin theme (admins + super admins) matching the React
+ *    workspace on the dashboard: warm scene photo, cream glass panels,
+ *    Manrope type, ink/coral/teal accents.
+ *
+ * Pages pass page-specific rules as $extraCss.
+ */
+
+/**
+ * Renders a number that counts up from zero to its real value on load.
+ * The final formatted value is in the markup, so it is correct without JS.
+ */
+function coraCountUp($value, string $prefix = '', string $suffix = '', int $decimals = 0): string
+{
+    $decimals = max(0, min(2, $decimals));
+    $value    = (float)$value;
+    $text     = $prefix . number_format($value, $decimals) . $suffix;
+
+    return sprintf(
+        '<span data-countup="%s" data-countup-prefix="%s" data-countup-suffix="%s" data-countup-decimals="%d">%s</span>',
+        htmlspecialchars((string)$value, ENT_QUOTES),
+        htmlspecialchars($prefix, ENT_QUOTES),
+        htmlspecialchars($suffix, ENT_QUOTES),
+        $decimals,
+        htmlspecialchars($text, ENT_QUOTES)
+    );
+}
+
+/**
+ * Client-side behaviour shared by every page: animated counters and tables
+ * that scroll horizontally on small screens. Output once per page from the
+ * theme functions below.
+ */
+function renderCoraClientScripts(): void
+{
+    ?>
+    <script>
+    (function () {
+        var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+        function format(value, decimals) {
+            var n = Number(value);
+            if (!isFinite(n)) { n = 0; }
+            return n.toLocaleString('en-US', {
+                minimumFractionDigits: decimals,
+                maximumFractionDigits: decimals
+            });
+        }
+
+        function settle(el) {
+            var target = parseFloat(el.getAttribute('data-countup') || '0');
+            var prefix = el.getAttribute('data-countup-prefix') || '';
+            var suffix = el.getAttribute('data-countup-suffix') || '';
+            var decimals = parseInt(el.getAttribute('data-countup-decimals') || '0', 10) || 0;
+            el.textContent = prefix + format(target, decimals) + suffix;
+        }
+
+        function animate(el) {
+            var target = parseFloat(el.getAttribute('data-countup') || '0');
+            var prefix = el.getAttribute('data-countup-prefix') || '';
+            var suffix = el.getAttribute('data-countup-suffix') || '';
+            var decimals = parseInt(el.getAttribute('data-countup-decimals') || '0', 10) || 0;
+
+            if (!isFinite(target)) { return settle(el); }
+            if (reduce) { return settle(el); }
+
+            var started = null;
+            var duration = 900;
+            var finished = false;
+
+            function finish() {
+                if (finished) { return; }
+                finished = true;
+                settle(el);
+            }
+
+            function step(now) {
+                if (started === null) { started = now; }
+                var progress = Math.min(1, (now - started) / duration);
+                var eased = 1 - Math.pow(1 - progress, 3);
+                el.textContent = prefix + format(target * eased, decimals) + suffix;
+                if (progress < 1) {
+                    window.requestAnimationFrame(step);
+                } else {
+                    finish();
+                }
+            }
+
+            el.textContent = prefix + format(0, decimals) + suffix;
+            window.requestAnimationFrame(step);
+            // Safety net for throttled/background tabs where rAF may stall.
+            window.setTimeout(finish, duration + 400);
+        }
+
+        function startCounters() {
+            var nodes = document.querySelectorAll('[data-countup]');
+            if (!nodes.length) { return; }
+
+            if (reduce || !('IntersectionObserver' in window)) {
+                Array.prototype.forEach.call(nodes, animate);
+                return;
+            }
+
+            var seen = new WeakSet();
+            var observer = new IntersectionObserver(function (entries) {
+                entries.forEach(function (entry) {
+                    if (!entry.isIntersecting || seen.has(entry.target)) { return; }
+                    seen.add(entry.target);
+                    observer.unobserve(entry.target);
+                    animate(entry.target);
+                });
+            }, { threshold: 0.2 });
+
+            Array.prototype.forEach.call(nodes, function (node) {
+                if (seen.has(node)) { return; }
+                observer.observe(node);
+            });
+        }
+
+        function wrapTables() {
+            var tables = document.querySelectorAll('table');
+            Array.prototype.forEach.call(tables, function (table) {
+                var parent = table.parentElement;
+                if (!parent) { return; }
+                if (parent.classList.contains('cora-table-scroll')) { return; }
+                if (parent.classList.contains('overflow-x-auto') || parent.classList.contains('overflow-auto')) { return; }
+                var wrap = document.createElement('div');
+                wrap.className = 'cora-table-scroll';
+                parent.insertBefore(wrap, table);
+                wrap.appendChild(table);
+            });
+        }
+
+        function startBars() {
+            var bars = document.querySelectorAll('[data-cora-bar]');
+            if (!bars.length) { return; }
+
+            Array.prototype.forEach.call(bars, function (bar) {
+                var target = bar.getAttribute('data-cora-bar');
+                if (!target) { return; }
+                if (reduce) { bar.style.width = target; return; }
+
+                bar.style.width = '0%';
+                bar.style.transition = 'width 900ms cubic-bezier(.22,.61,.36,1)';
+                var filled = false;
+
+                function fill() {
+                    if (filled) { return; }
+                    filled = true;
+                    window.requestAnimationFrame(function () { bar.style.width = target; });
+                }
+
+                if ('IntersectionObserver' in window) {
+                    var io = new IntersectionObserver(function (entries) {
+                        entries.forEach(function (entry) {
+                            if (!entry.isIntersecting) { return; }
+                            io.disconnect();
+                            fill();
+                        });
+                    }, { threshold: 0.35 });
+                    io.observe(bar);
+                    window.setTimeout(function () { io.disconnect(); fill(); }, 2500);
+                } else {
+                    window.setTimeout(fill, 150);
+                }
+            });
+        }
+
+        function enhanceSelects() {
+            var selects = document.querySelectorAll('select');
+            Array.prototype.forEach.call(selects, function (sel) {
+                if (sel.dataset.coraSelect === '1' || sel.multiple) { return; }
+                sel.dataset.coraSelect = '1';
+
+                var wrap = document.createElement('div');
+                wrap.className = 'cora-select';
+                sel.parentNode.insertBefore(wrap, sel);
+                wrap.appendChild(sel);
+
+                var baseClass = sel.className;
+                sel.className = baseClass + ' cora-select-native';
+                sel.tabIndex = -1;
+
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = baseClass + ' cora-select-btn';
+                btn.setAttribute('aria-haspopup', 'listbox');
+                btn.setAttribute('aria-expanded', 'false');
+                if (sel.getAttribute('aria-label')) {
+                    btn.setAttribute('aria-label', sel.getAttribute('aria-label'));
+                }
+                var value = document.createElement('span');
+                value.className = 'cora-select-value';
+                var chev = document.createElement('i');
+                chev.className = 'fa-solid fa-chevron-down cora-select-chev';
+                btn.appendChild(value);
+                btn.appendChild(chev);
+                wrap.appendChild(btn);
+
+                var menu = null;
+                var items = [];
+                var active = -1;
+
+                function label() {
+                    var opt = sel.options[sel.selectedIndex];
+                    value.textContent = opt ? opt.textContent.trim() : '';
+                }
+
+                function highlight() {
+                    items.forEach(function (item, i) {
+                        item.classList.toggle('is-active', i === active);
+                    });
+                    if (items[active]) {
+                        items[active].scrollIntoView({ block: 'nearest' });
+                    }
+                }
+
+                function choose(index) {
+                    sel.selectedIndex = index;
+                    label();
+                    close();
+                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+
+                function place() {
+                    if (!menu) { return; }
+                    var r = btn.getBoundingClientRect();
+                    var width = Math.max(r.width, 168);
+                    menu.style.minWidth = width + 'px';
+                    menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8)) + 'px';
+                    var top = r.bottom + 6;
+                    if (top + menu.offsetHeight > window.innerHeight - 8) {
+                        top = Math.max(8, r.top - menu.offsetHeight - 6);
+                    }
+                    menu.style.top = top + 'px';
+                }
+
+                function close() {
+                    if (!menu) { return; }
+                    menu.remove();
+                    menu = null;
+                    items = [];
+                    btn.setAttribute('aria-expanded', 'false');
+                    document.removeEventListener('mousedown', onDocDown, true);
+                    document.removeEventListener('keydown', onKey, true);
+                    window.removeEventListener('scroll', place, true);
+                    window.removeEventListener('resize', place);
+                }
+
+                function onDocDown(e) {
+                    if (menu && !menu.contains(e.target) && !btn.contains(e.target)) { close(); }
+                }
+
+                function onKey(e) {
+                    if (e.key === 'Escape') { e.preventDefault(); close(); btn.focus(); return; }
+                    if (e.key === 'Tab') { close(); return; }
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        var step = e.key === 'ArrowDown' ? 1 : -1;
+                        active = Math.max(0, Math.min(items.length - 1, active + step));
+                        highlight();
+                        return;
+                    }
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        if (active >= 0) { choose(active); }
+                    }
+                }
+
+                function open() {
+                    if (menu) { close(); return; }
+                    menu = document.createElement('div');
+                    menu.className = 'cora-select-menu';
+                    menu.setAttribute('role', 'listbox');
+
+                    items = [];
+                    Array.prototype.forEach.call(sel.options, function (opt, i) {
+                        var item = document.createElement('div');
+                        item.className = 'cora-select-option'
+                            + (opt.selected ? ' is-selected' : '')
+                            + (i === sel.selectedIndex ? ' is-active' : '');
+                        item.setAttribute('role', 'option');
+                        item.setAttribute('aria-selected', opt.selected ? 'true' : 'false');
+                        item.textContent = opt.textContent.trim();
+                        item.addEventListener('mousedown', function (e) {
+                            e.preventDefault();
+                            choose(i);
+                        });
+                        item.addEventListener('mouseenter', function () {
+                            active = i;
+                            highlight();
+                        });
+                        menu.appendChild(item);
+                        items.push(item);
+                    });
+
+                    document.body.appendChild(menu);
+                    active = sel.selectedIndex;
+                    btn.setAttribute('aria-expanded', 'true');
+                    place();
+                    highlight();
+                    document.addEventListener('mousedown', onDocDown, true);
+                    document.addEventListener('keydown', onKey, true);
+                    window.addEventListener('scroll', place, true);
+                    window.addEventListener('resize', place);
+                }
+
+                btn.addEventListener('click', function (e) { e.preventDefault(); open(); });
+                sel.addEventListener('change', label);
+                label();
+            });
+        }
+
+        function boot() {
+            wrapTables();
+            enhanceSelects();
+            startCounters();
+            startBars();
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', boot);
+        } else {
+            boot();
+        }
+    })();
+    </script>
+    <?php
+}
+
+/**
+ * The glassy design system is used by every signed-in account — admins,
+ * supervisors and officers — so all roles share one visual language. Public
+ * screens (login, setup) keep the original theme because no session exists yet.
+ */
+function coraGlassyTheme(): bool
+{
+    if (session_status() === PHP_SESSION_NONE) {
+        return false;
+    }
+
+    return !empty($_SESSION['user_id']);
+}
+
+/** Kept for callers written before the skin applied to every role. */
+function coraGlassyAdmin(): bool
+{
+    return coraGlassyTheme();
+}
+
+/**
+ * True when the signed-in account is the platform owner (super admin).
+ * Used to give that role its own brand surface (#006d5b) while every other
+ * role keeps the warm studio scene.
+ */
+function coraSuperAdminSurface(): bool
+{
+    if (session_status() === PHP_SESSION_NONE || empty($_SESSION['user_id'])) {
+        return false;
+    }
+
+    $role      = (string)($_SESSION['role_id'] ?? '');
+    $superRole = defined('ROLE_SUPER_ADMIN') ? ROLE_SUPER_ADMIN : 'super_admin';
+
+    return $role === $superRole;
+}
+
+/**
+ * Layout rules for the fixed left navigation rail. Shared by both skins so the
+ * rail inherits whichever glass-card / orange-gradient tokens are active.
+ */
+function coraSidebarCss(): string
+{
+    return <<<'CSS'
+        html.cora-has-sidebar body { padding-left: 292px; }
+        html.cora-has-sidebar .w-\[1400px\] { width: 100% !important; max-width: 1400px; }
+
+        .cora-sidebar {
+            position: fixed;
+            inset-block: 16px;
+            inset-inline-start: 16px;
+            width: 256px;
+            z-index: 70;
+            display: flex;
+            flex-direction: column;
+            padding: 14px 12px;
+            border-radius: 26px;
+            overflow: hidden;
+            color: inherit;
+        }
+        .cora-sidebar-brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 4px 6px 14px;
+            margin-bottom: 4px;
+            border-bottom: 1px solid currentColor;
+            border-bottom-color: color-mix(in srgb, currentColor 12%, transparent);
+        }
+        .cora-sidebar-logo {
+            width: 38px;
+            height: 38px;
+            border-radius: 13px;
+            display: grid;
+            place-items: center;
+            color: #fff;
+            font-size: 15px;
+            flex: none;
+        }
+        .cora-sidebar-name {
+            display: block;
+            font-size: 17px;
+            font-weight: 800;
+            letter-spacing: -0.01em;
+            line-height: 1.1;
+        }
+        .cora-sidebar-meta {
+            display: block;
+            max-width: 168px;
+            margin-top: 3px;
+            font-size: 9px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.12em;
+            opacity: 0.62;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .cora-sidebar-nav {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding: 4px 0;
+            overflow-y: auto;
+            scrollbar-width: thin;
+        }
+        .cora-side-group {
+            padding: 12px 10px 4px;
+            font-size: 9px;
+            font-weight: 800;
+            letter-spacing: 0.14em;
+            text-transform: uppercase;
+            opacity: 0.5;
+        }
+        .cora-side-link {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 9px 11px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: 600;
+            line-height: 1.2;
+            text-decoration: none;
+            color: inherit;
+            transition: background-color 0.15s ease, color 0.15s ease;
+        }
+        .cora-side-link i {
+            width: 16px;
+            flex: none;
+            text-align: center;
+            font-size: 12px;
+            opacity: 0.72;
+        }
+        .cora-side-link:hover { background-color: rgba(255, 255, 255, 0.4); }
+        .cora-side-link.is-active { color: #fff; font-weight: 700; }
+        .cora-side-link.is-active i { opacity: 1; }
+
+        .cora-sidebar-foot {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding-top: 10px;
+            border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+        }
+        .cora-availability {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            margin-top: 4px;
+            padding: 7px 10px;
+            border: 1px solid rgba(255, 255, 255, 0.45);
+            border-radius: 12px;
+            background: rgba(255, 255, 255, 0.32);
+            color: inherit;
+            font-size: 10.5px;
+            font-weight: 700;
+            text-align: left;
+            cursor: pointer;
+            transition: background-color 0.15s ease, border-color 0.15s ease;
+        }
+        .cora-availability:hover {
+            background: rgba(255, 255, 255, 0.55);
+            border-color: rgba(255, 255, 255, 0.75);
+        }
+        .cora-availability-text {
+            flex: 1;
+            min-width: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .cora-availability-text strong { font-weight: 800; }
+        .cora-availability-dot {
+            width: 8px;
+            height: 8px;
+            flex: none;
+            border-radius: 50%;
+            display: inline-block;
+            background: #94a3b8;
+            box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.18);
+        }
+        .cora-availability-dot.is-available { background: #10b981; box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2); }
+        .cora-availability-dot.is-busy      { background: #f59e0b; box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2); }
+        .cora-availability-dot.is-paused    { background: #94a3b8; box-shadow: 0 0 0 2px rgba(148, 163, 184, 0.22); }
+
+        .cora-availability-options {
+            display: grid;
+            gap: 8px;
+        }
+        .cora-availability-option {
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            padding: 10px 12px;
+            border: 1px solid rgba(120, 96, 80, 0.16);
+            border-radius: 14px;
+            background: rgba(255, 255, 255, 0.4);
+            cursor: pointer;
+            transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+        .cora-availability-option:hover { background: rgba(255, 255, 255, 0.62); }
+        .cora-availability-option input {
+            position: absolute;
+            opacity: 0;
+            pointer-events: none;
+        }
+        .cora-availability-option:has(input:checked) {
+            border-color: rgba(234, 88, 12, 0.55);
+            background: rgba(255, 245, 236, 0.9);
+            box-shadow: 0 6px 18px rgba(234, 88, 12, 0.12);
+        }
+        .cora-availability-option:has(input:focus-visible) {
+            outline: 2px solid rgba(234, 88, 12, 0.5);
+            outline-offset: 2px;
+        }
+        .cora-availability-option .cora-availability-dot { margin-top: 5px; }
+        .cora-availability-option-text { display: grid; gap: 2px; }
+        .cora-availability-option-text strong { font-size: 12px; font-weight: 800; color: #1f2937; }
+        .cora-availability-option-text small { font-size: 10.5px; font-weight: 600; color: #6b7280; line-height: 1.45; }
+
+        .cora-sidebar-user {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            text-decoration: none;
+            color: inherit;
+        }
+        .cora-sidebar-avatar {
+            width: 32px;
+            height: 32px;
+            flex: none;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            font-size: 11px;
+            font-weight: 800;
+            color: #fff;
+        }
+        .cora-sidebar-username {
+            display: block;
+            font-size: 11px;
+            font-weight: 700;
+            line-height: 1.25;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .cora-sidebar-userrole {
+            display: block;
+            font-size: 9px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            opacity: 0.6;
+        }
+        .cora-sidebar-logout {
+            width: 32px;
+            height: 32px;
+            flex: none;
+            display: grid;
+            place-items: center;
+            border-radius: 10px;
+            text-decoration: none;
+            color: #a43c27;
+            background-color: rgba(255, 255, 255, 0.42);
+            border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+        }
+
+        .cora-sidebar-toggle {
+            display: none;
+            position: fixed;
+            top: 14px;
+            left: 14px;
+            z-index: 80;
+            width: 42px;
+            height: 42px;
+            align-items: center;
+            justify-content: center;
+            border-radius: 12px;
+            color: inherit;
+        }
+        .cora-sidebar-scrim {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 65;
+            background-color: rgba(33, 25, 22, 0.5);
+            backdrop-filter: blur(2px);
+        }
+
+        @media (max-width: 1023px) {
+            .cora-sidebar {
+                inset-block: 12px;
+                inset-inline-start: 12px;
+                width: min(280px, 84vw);
+                transform: translateX(-120%);
+                transition: transform 0.25s ease;
+            }
+            html.cora-sidebar-open .cora-sidebar { transform: none; }
+            html.cora-sidebar-open .cora-sidebar-scrim { display: block; }
+            .cora-sidebar-toggle { display: flex; }
+            html.cora-has-sidebar body { padding-left: 24px; padding-top: 76px; }
+            html.cora-has-sidebar .w-\[1400px\] { max-width: 100%; }
+        }
+
+        @media print {
+            .cora-sidebar, .cora-sidebar-toggle, .cora-sidebar-scrim { display: none !important; }
+            html.cora-has-sidebar body { padding-left: 0 !important; padding-top: 0 !important; }
+        }
+
+        /* ---------- Responsive layout (all signed-in pages) ---------- */
+        .w-\[1400px\] { width: 100% !important; max-width: 1400px; }
+
+        @media (max-width: 1240px) {
+            .grid-cols-12 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+            .grid-cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+            .grid-cols-5 { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+            .col-span-3, .col-span-4 { grid-column: span 1 / span 1 !important; }
+            .col-span-5, .col-span-6, .col-span-7, .col-span-8, .col-span-9, .col-span-12 { grid-column: span 2 / span 2 !important; }
+            .glass-card.h-\[240px\], .glass-card.h-\[310px\] { height: auto !important; min-height: 190px; }
+            img.h-\[240px\] { height: 240px !important; }
+        }
+
+        @media (max-width: 760px) {
+            .grid-cols-12, .grid-cols-4, .grid-cols-3, .grid-cols-5, .grid-cols-2 {
+                grid-template-columns: minmax(0, 1fr) !important;
+            }
+            .col-span-3, .col-span-4, .col-span-5, .col-span-6,
+            .col-span-7, .col-span-8, .col-span-9, .col-span-12 {
+                grid-column: span 1 / span 1 !important;
+            }
+            .glass-card.h-\[240px\], .glass-card.h-\[310px\] { height: auto !important; min-height: 0; }
+            img.h-\[240px\] { height: 180px !important; }
+            .w-\[1400px\], .w-\[600px\], .w-\[500px\], .w-\[420px\], .w-\[360px\] { max-width: 100% !important; }
+
+            /* Flex rows (title + actions, tab bars) wrap instead of pushing the page wider. */
+            [class*="space-x-"] { flex-wrap: wrap; row-gap: 0.5rem; }
+            .whitespace-nowrap { white-space: normal; }
+        }
+
+        /* Tables scroll inside their card instead of being clipped. */
+        .cora-table-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+        /* Dropdowns: the native option list is replaced by a glass menu that
+           matches the page. The real <select> stays in the form for submits. */
+        .cora-select { position: relative; display: inline-block; width: 100%; }
+        .cora-select-btn {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: .5rem;
+            width: 100%;
+            text-align: left;
+            cursor: pointer;
+            font: inherit;
+            color: inherit;
+        }
+        .cora-select-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .cora-select-chev { font-size: 9px; opacity: .55; flex: 0 0 auto; transition: transform .18s ease; }
+        .cora-select-btn[aria-expanded="true"] .cora-select-chev { transform: rotate(180deg); }
+        .cora-select-native {
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+            overflow: hidden !important;
+            inset-inline-start: 0;
+            bottom: 0;
+        }
+        .cora-select-native option { background: #fffaf3; color: #3f3128; }
+        .cora-select-menu {
+            position: fixed;
+            z-index: 2000;
+            max-height: 288px;
+            overflow-y: auto;
+            padding: 6px;
+            border-radius: 16px;
+            background: rgba(255, 253, 249, .96);
+            color: #3f3128;
+            border: 1px solid rgba(122, 92, 66, .16);
+            box-shadow: 0 22px 48px rgba(70, 45, 30, .18), 0 2px 6px rgba(70, 45, 30, .06);
+            backdrop-filter: blur(10px);
+        }
+        .cora-select-option {
+            padding: 8px 11px;
+            border-radius: 10px;
+            font-size: 12px;
+            font-weight: 600;
+            line-height: 1.35;
+            cursor: pointer;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .cora-select-option.is-active { background: rgba(214, 106, 63, .12); }
+        .cora-select-option.is-selected { color: #c2521f; font-weight: 800; }
+        .cora-select-option.is-selected.is-active { background: rgba(214, 106, 63, .18); }
+        .cora-table-scroll > table { min-width: 640px; }
+
+        /* ---------- Add-customer dialog ---------- */
+        .cora-modal {
+            position: fixed;
+            inset: 0;
+            z-index: 120;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+        }
+        .cora-modal[hidden] { display: none; }
+        .cora-modal-backdrop {
+            position: absolute;
+            inset: 0;
+            background-color: rgba(33, 25, 22, 0.58);
+            backdrop-filter: blur(4px);
+        }
+        .cora-modal-card {
+            position: relative;
+            z-index: 1;
+            width: min(460px, 100%);
+            max-height: calc(100vh - 32px);
+            overflow-y: auto;
+            padding: 24px;
+            border-radius: 26px;
+            background: linear-gradient(144deg, rgba(255, 251, 245, 0.94), rgba(250, 242, 232, 0.95));
+        }
+        .cora-modal-head {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+        .cora-modal-title { font-size: 18px; font-weight: 800; letter-spacing: -0.01em; }
+        .cora-modal-sub { margin-top: 2px; font-size: 11px; font-weight: 600; opacity: 0.62; }
+        .cora-modal-close {
+            display: grid;
+            place-items: center;
+            flex: none;
+            width: 34px;
+            height: 34px;
+            border: 0;
+            border-radius: 10px;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        .cora-modal-form { display: flex; flex-direction: column; gap: 14px; }
+        .cora-field { display: flex; flex-direction: column; gap: 4px; }
+        .cora-field label { font-size: 11px; font-weight: 700; }
+        .cora-field input {
+            width: 100%;
+            padding: 10px 12px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: 600;
+            outline: none;
+        }
+        .cora-modal-error {
+            padding: 8px 10px;
+            border-radius: 10px;
+            font-size: 11px;
+            font-weight: 700;
+            color: #b3271b;
+            background-color: rgba(255, 226, 220, 0.72);
+            border: 1px solid rgba(179, 39, 27, 0.25);
+        }
+        .cora-modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+        .cora-btn-ghost {
+            padding: 10px 18px;
+            border: 1px solid rgba(0, 0, 0, 0.06);
+            border-radius: 12px;
+            font-size: 11px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .cora-btn-primary {
+            padding: 10px 20px;
+            border: 0;
+            border-radius: 12px;
+            font-size: 11px;
+            font-weight: 700;
+            color: #fcf1e5;
+            cursor: pointer;
+        }
+        .cora-btn-primary:disabled { opacity: 0.7; cursor: default; }
+        @media (max-width: 760px) { .cora-modal-card { width: 100%; } }
+CSS;
+}
+
+/**
+ * Full teal surface for every signed-in page (all roles share one design).
+ */
+function coraPlatformPaletteCss(): string
+{
+    return coraTealBackdropCss('html.cora-admin.cora-teal')
+         . coraTealPaletteCss('html.cora-admin.cora-teal');
+}
+
+/**
+ * Fixed teal backdrop behind a whole working surface.
+ */
+function coraTealBackdropCss(string $scope): string
+{
+    return str_replace('%SCOPE%', $scope, <<<'CSS'
+        /* ============ backdrop: CORA brand teal #006d5b ============ */
+        %SCOPE% { background: #006d5b; }
+
+        %SCOPE% body::before {
+            background:
+                radial-gradient(1200px 760px at 6% -12%, rgba(0, 158, 128, 0.55), transparent 62%),
+                radial-gradient(1000px 700px at 100% 0%, rgba(0, 82, 69, 0.62), transparent 66%),
+                linear-gradient(180deg, #006d5b 0%, #005a4a 100%);
+            filter: none;
+        }
+
+        %SCOPE% body::after {
+            background:
+                radial-gradient(1000px 560px at 50% 118%, rgba(0, 36, 30, 0.55), transparent 72%),
+                linear-gradient(180deg, rgba(255, 255, 255, 0.07), transparent 42%);
+        }
+CSS
+    );
+}
+
+/**
+ * The teal/mint token set, reusable on any surface via $scope
+ * (e.g. 'html.cora-admin.cora-super' or 'html.cora-auth').
+ *
+ * The base themes are deliberately warm: cream glass, coral accents and brown
+ * ink. These rules re-tone every warm token to a cool teal/mint family.
+ * Semantic status colours (red / amber / green) are left alone on purpose -
+ * a warning still has to read as a warning.
+ */
+function coraTealPaletteCss(string $scope): string
+{
+    return str_replace('%SCOPE%', $scope, <<<'CSS'
+        /* ============ glass surfaces: cream -> mint ============
+           Opacity is deliberately high (0.82+): over the teal backdrop a
+           translucent cream glass would flatten to mid-green and kill text
+           contrast, so the cards read as bright mint panels instead. */
+        %SCOPE% .glass-card {
+            background: linear-gradient(144deg, rgba(247, 255, 252, 0.9), rgba(233, 251, 245, 0.86) 44%, rgba(251, 255, 253, 0.88));
+            border: 1px solid rgba(214, 255, 245, 0.55);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6), 0 18px 44px rgba(0, 38, 32, 0.32);
+            color: #06302a;
+        }
+        %SCOPE% .glass-pill {
+            background: rgba(243, 254, 250, 0.85);
+            border: 1px solid rgba(214, 255, 245, 0.6);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 8px 20px rgba(0, 38, 32, 0.2);
+            color: #06302a;
+        }
+        %SCOPE% .cora-topbar {
+            background: linear-gradient(144deg, rgba(247, 255, 252, 0.88), rgba(233, 251, 245, 0.8));
+            border-color: rgba(214, 255, 245, 0.6);
+        }
+        %SCOPE% .cora-modal-card {
+            background: linear-gradient(144deg, rgba(246, 255, 252, 0.96), rgba(232, 250, 245, 0.97));
+            color: #06302a;
+        }
+        %SCOPE% .card-shadow { box-shadow: 0 22px 52px rgba(0, 34, 29, 0.3); }
+
+        /* ============ ink ramp: brown -> deep teal ============ */
+        %SCOPE% body { color: #06302a; }
+        %SCOPE% .text-slate-950,
+        %SCOPE% .text-slate-900 { color: #052b25 !important; }
+        %SCOPE% .text-slate-800 { color: #0a3b33 !important; }
+        %SCOPE% .text-slate-700 { color: #114a41 !important; }
+        %SCOPE% .text-slate-600 { color: #1c5d52 !important; }
+        %SCOPE% .text-slate-500 { color: #22665c !important; }
+        %SCOPE% .text-slate-400 { color: #37756b !important; }
+        %SCOPE% .text-slate-300 { color: #5d8d84 !important; }
+
+        /* ============ accents: coral / cool-blue -> brand teal ============ */
+        %SCOPE% .text-orange-600,
+        %SCOPE% .text-orange-700 { color: #00654f !important; }
+        %SCOPE% .text-orange-500 { color: #00715b !important; }
+        %SCOPE% .text-sky-600,
+        %SCOPE% .text-sky-700 { color: #086570 !important; }
+        %SCOPE% .text-sky-500 { color: #0b7a86 !important; }
+
+        /* ============ neutral fills ============ */
+        %SCOPE% .bg-white,
+        %SCOPE% .bg-white\/90,
+        %SCOPE% .bg-white\/85,
+        %SCOPE% .bg-white\/80,
+        %SCOPE% .bg-white\/70,
+        %SCOPE% .bg-white\/60,
+        %SCOPE% .bg-white\/50,
+        %SCOPE% .bg-white\/40,
+        %SCOPE% .bg-slate-50,
+        %SCOPE% .bg-slate-100 { background-color: rgba(240, 253, 249, 0.4) !important; }
+
+        %SCOPE% .bg-white\/95,
+        %SCOPE% .bg-slate-50\/80,
+        %SCOPE% .bg-slate-100\/80 { background-color: rgba(240, 253, 249, 0.62) !important; }
+
+        %SCOPE% .bg-orange-50,
+        %SCOPE% .bg-orange-100 { background-color: rgba(0, 150, 126, 0.13) !important; }
+
+        %SCOPE% .bg-sky-50,
+        %SCOPE% .bg-sky-100 { background-color: rgba(0, 130, 150, 0.13) !important; }
+
+        %SCOPE% .hover\:bg-white:hover,
+        %SCOPE% .hover\:bg-white\/80:hover,
+        %SCOPE% .hover\:bg-slate-50:hover,
+        %SCOPE% .hover\:bg-orange-50:hover { background-color: rgba(240, 253, 249, 0.62) !important; }
+
+        /* ============ hairlines ============ */
+        %SCOPE% .border-orange-100,
+        %SCOPE% .border-orange-200,
+        %SCOPE% .border-slate-100,
+        %SCOPE% .border-slate-200,
+        %SCOPE% .border-gray-100,
+        %SCOPE% .border-gray-200,
+        %SCOPE% .border-white\/20,
+        %SCOPE% .border-white\/30 { border-color: rgba(214, 255, 245, 0.42) !important; }
+
+        %SCOPE% .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+        %SCOPE% .divide-slate-200 > :not([hidden]) ~ :not([hidden]),
+        %SCOPE% .divide-orange-100 > :not([hidden]) ~ :not([hidden]),
+        %SCOPE% .divide-orange-200 > :not([hidden]) ~ :not([hidden]) { border-color: rgba(214, 255, 245, 0.34) !important; }
+
+        /* ============ tables ============ */
+        %SCOPE% thead tr { background-color: rgba(224, 255, 246, 0.24); }
+        %SCOPE% th { color: #22665c; }
+        %SCOPE% tbody tr { border-color: rgba(214, 255, 245, 0.34); }
+        %SCOPE% tbody tr:hover { background-color: rgba(224, 255, 246, 0.18); }
+        %SCOPE% table { border-color: rgba(214, 255, 245, 0.34); }
+
+        /* ============ form fields ============ */
+        %SCOPE% input,
+        %SCOPE% select,
+        %SCOPE% textarea { color: #06302a; border-color: rgba(214, 255, 245, 0.55); }
+        %SCOPE% input::placeholder,
+        %SCOPE% textarea::placeholder { color: #37756b; }
+
+        /* Helper line under a form field (e.g. the phone-format rule). */
+        %SCOPE% .cora-field-note {
+            display: block;
+            margin-top: 5px;
+            font-size: 10px;
+            font-weight: 600;
+            line-height: 1.45;
+            color: #37756b;
+        }
+        %SCOPE% select option { background: #eafcf6; color: #06302a; }
+        %SCOPE% .cora-select-native option { background: #eafcf6; color: #06302a; }
+        %SCOPE% .cora-select-menu {
+            background: rgba(244, 255, 251, 0.97);
+            color: #06302a;
+            border-color: rgba(0, 109, 91, 0.2);
+            box-shadow: 0 22px 48px rgba(0, 38, 32, 0.22), 0 2px 6px rgba(0, 38, 32, 0.08);
+        }
+        %SCOPE% .cora-select-option.is-active { background: rgba(0, 140, 116, 0.14); }
+        %SCOPE% .cora-select-option.is-selected { color: #006d5b; }
+        %SCOPE% .cora-select-option.is-selected.is-active { background: rgba(0, 140, 116, 0.2); }
+
+        /* ============ gradients ============
+           Kept dark enough that white labels on them stay above 4.5:1
+           (#00715b is the lightest stop, white sits at 5.2:1). */
+        %SCOPE% .orange-gradient {
+            background: linear-gradient(135deg, #003f35 0%, #00594c 52%, #00715b 100%);
+            color: #ecfff9;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 10px 24px rgba(0, 60, 50, 0.34);
+        }
+        %SCOPE% .orange-dominant-gradient {
+            background: linear-gradient(110deg, #003f35 0%, #00594c 55%, #00715b 100%);
+            color: #ecfff9;
+        }
+        %SCOPE% .stripe-bg {
+            background: repeating-linear-gradient(-45deg, #006d5b, #006d5b 6px, #007b62, #007b62 12px);
+        }
+
+        /* ============ chrome ============ */
+        %SCOPE% .cora-btn-primary {
+            background: linear-gradient(135deg, #003f35 0%, #00594c 52%, #00715b 100%);
+            color: #ecfff9;
+        }
+        %SCOPE% .cora-sidebar-toggle { color: #006d5b; }
+        %SCOPE% .cora-topbar .font-bold.text-lg { color: #052b25; }
+        %SCOPE% ::-webkit-scrollbar-thumb { background: rgba(220, 255, 248, 0.45); }
+        %SCOPE% ::-webkit-scrollbar-track  { background: rgba(0, 45, 38, 0.35); }
+
+        /* Illustration assets ship on a white card. Multiply drops that white
+           away so the artwork sits on the mint panel instead of punching a
+           bright rectangle through it. */
+        html.cora-teal .cora-hero-illustration {
+            mix-blend-mode: multiply;
+            opacity: 0.94;
+        }
+CSS
+    );
+}
+
+/**
+ * Sign-in / public surface: same teal system as the platform owner, but with no
+ * fixed backdrop (the login page paints its own split panels) plus the panel
+ * surfaces that page uses.
+ */
+function coraAuthPaletteCss(): string
+{
+    return coraTealPaletteCss('html.cora-auth') . <<<'CSS'
+        /* ============ sign-in page ============ */
+        html.cora-auth body { background-color: #eefaf6; }
+
+        /* Right-hand backdrop: no longer a flat mint field - two soft teal
+           washes give it depth without competing with the card. */
+        html.cora-auth .cora-auth-backdrop-tint {
+            background:
+                radial-gradient(760px 540px at 88% 6%, rgba(0, 161, 132, 0.16), transparent 68%),
+                radial-gradient(660px 500px at 6% 102%, rgba(0, 109, 91, 0.12), transparent 70%),
+                linear-gradient(150deg, #f4fffb 0%, #eefaf6 48%, #e6f7f1 100%);
+        }
+
+        /* Card sits over both split panels, so it is opaque: a translucent
+           panel here would tint green where it crosses the teal half. */
+        html.cora-auth .cora-auth-card {
+            background: linear-gradient(144deg, #f8fffd 0%, #eafaf5 100%);
+            box-shadow: 0 30px 68px rgba(0, 40, 34, 0.3), 0 4px 14px rgba(0, 40, 34, 0.12);
+        }
+
+        html.cora-auth .cora-auth-form { background: #f8fffd; }
+
+        /* Brand (left) panel: kept two steps darker than the #006d5b backdrop
+           so white copy stays legible all the way down the gradient, plus a
+           teal glow in the empty top-right corner (white/85 is 5.15:1 there). */
+        html.cora-auth .cora-auth-brand {
+            background:
+                radial-gradient(560px 440px at 84% 8%, rgba(0, 190, 158, 0.18), transparent 66%),
+                linear-gradient(150deg, #003a31 0%, #004c40 55%, #00594c 100%);
+        }
+
+        html.cora-auth .cora-auth-brand .bg-white\/20 {
+            background-color: rgba(236, 255, 249, 0.16) !important;
+            border: 1px solid rgba(214, 255, 245, 0.28);
+        }
+
+        /* Field focus rings + error banner tuned to the new surface. */
+        html.cora-auth .focus\:ring-orange-300:focus { --tw-ring-color: rgba(0, 109, 91, 0.35) !important; }
+
+        /* ---- field icons ----
+           Inline SVG rather than an icon font: sharp at any size, tinted by
+           currentColor and rendered even if the Font Awesome CDN is blocked. */
+        html.cora-auth .cora-field-icon {
+            position: absolute;
+            left: 14px;
+            top: 50%;
+            width: 18px;
+            height: 18px;
+            transform: translateY(-50%);
+            display: flex;
+            align-items: center;
+            color: #00715b;
+            pointer-events: none;
+            /* .glass-pill carries backdrop-filter, which makes it a stacking
+               context that paints over this earlier sibling - so the icon has
+               to be lifted explicitly or it is invisible. */
+            z-index: 2;
+        }
+        html.cora-auth .cora-field-icon svg { width: 18px; height: 18px; display: block; }
+
+        html.cora-auth .cora-field-toggle {
+            position: absolute;
+            right: 8px;
+            top: 50%;
+            width: 32px;
+            height: 32px;
+            transform: translateY(-50%);
+            display: grid;
+            place-items: center;
+            border: 0;
+            border-radius: 9px;
+            background: transparent;
+            color: #37756b;
+            cursor: pointer;
+            z-index: 2;
+            transition: color 0.15s ease, background-color 0.15s ease;
+        }
+        html.cora-auth .cora-field-toggle:hover { color: #00654f; background: rgba(0, 109, 91, 0.1); }
+        html.cora-auth .cora-field-toggle:focus-visible { outline: 2px solid rgba(0, 109, 91, 0.45); outline-offset: 1px; }
+        html.cora-auth .cora-field-toggle svg { width: 18px; height: 18px; display: block; }
+        html.cora-auth .cora-field-toggle .cora-eye-off { display: none; }
+        html.cora-auth .cora-field-toggle.is-visible .cora-eye { display: none; }
+        html.cora-auth .cora-field-toggle.is-visible .cora-eye-off { display: block; }
+        html.cora-auth .border-red-200 { border-color: rgba(163, 35, 27, 0.22) !important; }
+        html.cora-auth .bg-red-50 { background-color: rgba(255, 226, 220, 0.55) !important; }
+        html.cora-auth .text-red-700 { color: #a3231b !important; }
+
+        /* Contain the browser shimmer on the split panels. */
+        html.cora-auth input:-webkit-autofill {
+            -webkit-text-fill-color: #052b25;
+            -webkit-box-shadow: inset 0 0 0 1000px #eafaf5;
+        }
+CSS;
+}
+
+function renderCoraTheme(string $extraCss = ''): void
+{
+    if (coraGlassyTheme()) {
+        renderGlassyAdminTheme($extraCss);
+        return;
+    }
+
+    ?>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #fdfaf6;
+            color: #111827;
+        }
+        .orange-gradient {
+            background: linear-gradient(135deg, #ff8c00 0%, #ffa500 50%, #ffb732 100%);
+        }
+        .orange-dominant-gradient {
+            background: linear-gradient(135deg, #ff7b00 0%, #ffa500 70%, #38bdf8 100%);
+        }
+        .glass-card {
+            background: rgba(255, 255, 255, 0.78);
+            backdrop-filter: blur(28px);
+            -webkit-backdrop-filter: blur(28px);
+            border: 1px solid rgba(255, 140, 0, 0.3);
+            box-shadow: 0 20px 50px rgba(255, 140, 0, 0.15), 0 10px 20px rgba(14, 165, 233, 0.05);
+        }
+        .glass-pill {
+            background: rgba(255, 255, 255, 0.85);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 140, 0, 0.25);
+            box-shadow: inset 2px 2px 4px 0 rgba(255, 255, 255, 1);
+        }
+        .stripe-bg {
+            background: repeating-linear-gradient(
+                -45deg,
+                #ff8c00,
+                #ff8c00 6px,
+                #38bdf8 6px,
+                #38bdf8 12px
+            );
+        }
+        .card-shadow {
+            box-shadow: 0 25px 60px rgba(0, 0, 0, 0.12), 0 10px 25px rgba(0, 0, 0, 0.08);
+        }
+        @keyframes float1 {
+            0%, 100% { transform: translate(0, 0) scale(1) rotate(0deg); }
+            50% { transform: translate(25px, -30px) scale(1.06) rotate(12deg); }
+        }
+        @keyframes float2 {
+            0%, 100% { transform: translate(0, 0) scale(1) rotate(0deg); }
+            50% { transform: translate(-30px, 25px) scale(0.94) rotate(-12deg); }
+        }
+        .animate-float-1 { animation: float1 8s ease-in-out infinite; }
+        .animate-float-2 { animation: float2 11s ease-in-out infinite; }
+        <?= coraSidebarCss() ?>
+        <?= $extraCss ?>
+        /* Public pages (sign-in etc.) share the same teal token palette,
+           without the fixed backdrop these pages draw themselves. */
+        <?= coraTealPaletteCss('html') ?>
+    </style>
+    <?php
+    renderCoraClientScripts();
+}
+
+/**
+ * Glassy skin used by every signed-in account. Scoped to html.cora-admin so it
+ * can never leak into the public login/setup screens, and emitted after the
+ * Tailwind CDN tag.
+ */
+function renderGlassyAdminTheme(string $extraCss = ''): void
+{
+    ?>
+    <style>
+        @font-face {
+            font-family: 'Manrope CA';
+            src: url('assets/glassy/assets/manrope-latin-wght-normal.woff2') format('woff2');
+            font-weight: 200 800;
+            font-style: normal;
+            font-display: swap;
+        }
+
+        html.cora-admin { background: #ab8e76; }
+        html.cora-admin body {
+            font-family: 'Manrope CA', 'Manrope', 'Inter', system-ui, -apple-system, sans-serif;
+            background: transparent;
+            color: #25201e;
+            -webkit-font-smoothing: antialiased;
+            font-variant-numeric: tabular-nums;
+        }
+
+        /* Warm studio scene behind every admin page (works even on pages that
+           never call renderCoraBackground()). */
+        html.cora-admin body::before {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            pointer-events: none;
+            background: #ab8e76 url('assets/glassy/scene.jpg') center 58% / cover no-repeat;
+            filter: sepia(0.2) saturate(0.8) brightness(0.9);
+        }
+        html.cora-admin body::after {
+            content: '';
+            position: fixed;
+            inset: 0;
+            z-index: -1;
+            pointer-events: none;
+            background:
+                linear-gradient(116deg, rgba(73, 48, 37, 0.42), transparent 44%, rgba(162, 101, 63, 0.24) 76%, transparent 100%),
+                linear-gradient(0deg, rgba(53, 33, 25, 0.4), transparent 60%),
+                linear-gradient(180deg, rgba(252, 241, 229, 0.16), rgba(252, 241, 229, 0.3));
+        }
+
+        html.cora-admin h1,
+        html.cora-admin h2,
+        html.cora-admin h3 { letter-spacing: -0.02em; }
+
+        /* ---- surfaces (matches the React panel glass) ---- */
+        html.cora-admin .glass-card {
+            background: linear-gradient(144deg, rgba(255, 251, 245, 0.38), rgba(250, 242, 232, 0.46) 42%, rgba(255, 253, 247, 0.3));
+            border: 1px solid rgba(255, 253, 246, 0.51);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 18px 44px rgba(53, 33, 25, 0.2);
+            backdrop-filter: blur(26px) saturate(1.06);
+            -webkit-backdrop-filter: blur(26px) saturate(1.06);
+            color: #25201e;
+        }
+        html.cora-admin .glass-card.rounded-3xl { border-radius: 28px; }
+        html.cora-admin .glass-pill {
+            background: rgba(255, 250, 245, 0.44);
+            border: 1px solid rgba(255, 253, 246, 0.55);
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 8px 20px rgba(53, 33, 25, 0.12);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            color: #25201e;
+        }
+        html.cora-admin .orange-gradient {
+            background: linear-gradient(135deg, #a43c27 0%, #bf5638 60%, #d2764f 100%);
+            color: #fcf1e5;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 10px 24px rgba(164, 60, 39, 0.28);
+        }
+        html.cora-admin .orange-dominant-gradient {
+            background: linear-gradient(110deg, #a43c27 0%, #c25a3f 60%, #137d6f 100%);
+            color: #fcf1e5;
+        }
+        html.cora-admin .stripe-bg {
+            background: repeating-linear-gradient(-45deg, #a43c27, #a43c27 6px, #137d6f, #137d6f 12px);
+        }
+        html.cora-admin .card-shadow {
+            box-shadow: 0 22px 52px rgba(38, 30, 27, 0.22);
+        }
+
+        /* ---- ink + warm text (replaces the cool slate ramp) ---- */
+        html.cora-admin .text-slate-950,
+        html.cora-admin .text-slate-900 { color: #221c19 !important; }
+        html.cora-admin .text-slate-800 { color: #2c2521 !important; }
+        html.cora-admin .text-slate-700 { color: #3a312c !important; }
+        html.cora-admin .text-slate-600 { color: #554a43 !important; }
+        html.cora-admin .text-slate-500 { color: #6b5b52 !important; }
+        html.cora-admin .text-slate-400 { color: #8a776c !important; }
+        html.cora-admin .text-orange-600,
+        html.cora-admin .text-orange-700 { color: #a43c27 !important; }
+        html.cora-admin .text-orange-500 { color: #bf5638 !important; }
+        html.cora-admin .text-sky-600,
+        html.cora-admin .text-sky-700 { color: #137d6f !important; }
+        html.cora-admin .text-sky-500 { color: #178f7f !important; }
+
+        /* ---- neutral fills become warm cream instead of white ---- */
+        html.cora-admin .bg-white,
+        html.cora-admin .bg-white\/90,
+        html.cora-admin .bg-white\/85,
+        html.cora-admin .bg-white\/80,
+        html.cora-admin .bg-white\/70,
+        html.cora-admin .bg-white\/60,
+        html.cora-admin .bg-white\/50,
+        html.cora-admin .bg-white\/40,
+        html.cora-admin .bg-slate-50,
+        html.cora-admin .bg-slate-100 { background-color: rgba(255, 251, 245, 0.34) !important; }
+        html.cora-admin .bg-white\/95,
+        html.cora-admin .bg-slate-50\/80,
+        html.cora-admin .bg-slate-100\/80 { background-color: rgba(255, 251, 245, 0.5) !important; }
+        html.cora-admin .bg-orange-50,
+        html.cora-admin .bg-orange-100 { background-color: rgba(255, 236, 224, 0.42) !important; }
+        html.cora-admin .bg-sky-50,
+        html.cora-admin .bg-sky-100 { background-color: rgba(214, 240, 235, 0.34) !important; }
+        html.cora-admin .hover\:bg-white:hover,
+        html.cora-admin .hover\:bg-white\/80:hover,
+        html.cora-admin .hover\:bg-slate-50:hover,
+        html.cora-admin .hover\:bg-orange-50:hover { background-color: rgba(255, 253, 246, 0.6) !important; }
+
+        /* ---- warm hairlines ---- */
+        html.cora-admin .border-orange-100,
+        html.cora-admin .border-orange-200,
+        html.cora-admin .border-slate-100,
+        html.cora-admin .border-slate-200,
+        html.cora-admin .border-gray-100,
+        html.cora-admin .border-gray-200,
+        html.cora-admin .border-white\/20,
+        html.cora-admin .border-white\/30 { border-color: rgba(255, 253, 246, 0.44) !important; }
+        html.cora-admin .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+        html.cora-admin .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-color: rgba(255, 253, 246, 0.36) !important; }
+
+        /* ---- form fields ---- */
+        html.cora-admin input,
+        html.cora-admin select,
+        html.cora-admin textarea {
+            color: #25201e;
+            border-color: rgba(255, 253, 246, 0.5);
+        }
+        html.cora-admin input::placeholder,
+        html.cora-admin textarea::placeholder { color: #8a776c; }
+        html.cora-admin select option { background: #fbf3e9; color: #25201e; }
+        html.cora-admin input[type="date"]::-webkit-calendar-picker-indicator { opacity: 0.55; }
+
+        /* ---- tables ---- */
+        html.cora-admin thead tr { background-color: rgba(255, 253, 246, 0.26); }
+        html.cora-admin th { color: #6b5b52; }
+        html.cora-admin tbody tr { border-color: rgba(255, 253, 246, 0.34); }
+        html.cora-admin tbody tr:hover { background-color: rgba(255, 253, 246, 0.2); }
+        html.cora-admin table { border-color: rgba(255, 253, 246, 0.34); }
+
+        /* ---- overlays / modals ---- */
+        html.cora-admin .bg-black\/40,
+        html.cora-admin .bg-black\/50,
+        html.cora-admin .bg-slate-900\/50 { background-color: rgba(33, 25, 22, 0.62) !important; }
+
+        /* ---- nav bar ---- */
+        html.cora-admin .cora-topbar {
+            background: linear-gradient(144deg, rgba(255, 251, 245, 0.46), rgba(250, 242, 232, 0.32));
+            border: 1px solid rgba(255, 253, 246, 0.55);
+            border-radius: 26px;
+            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 18px 44px rgba(53, 33, 25, 0.22);
+            backdrop-filter: blur(28px) saturate(1.08);
+            -webkit-backdrop-filter: blur(28px) saturate(1.08);
+        }
+        html.cora-admin .cora-topbar .font-bold.text-lg { color: #211b18; letter-spacing: -0.01em; }
+
+        /* ---- scrolling ---- */
+        html.cora-admin ::-webkit-scrollbar { width: 10px; height: 10px; }
+        html.cora-admin ::-webkit-scrollbar-thumb { background: rgba(252, 241, 229, 0.5); border-radius: 99px; }
+        html.cora-admin ::-webkit-scrollbar-track { background: rgba(53, 33, 25, 0.12); }
+
+        /* Platform design: every signed-in page uses the teal surface. */
+        <?= coraPlatformPaletteCss() ?>
+
+        <?= coraSidebarCss() ?>
+
+        <?= $extraCss ?>
+    </style>
+    <script>
+        document.documentElement.classList.add('cora-admin');
+        document.documentElement.classList.add('cora-teal');
+        <?php if (coraSuperAdminSurface()): ?>document.documentElement.classList.add('cora-super');<?php endif; ?>
+    </script>
+    <?php
+    renderCoraClientScripts();
+}
+
+/**
+ * Page backdrop.
+ *  - admins: the warm studio photo used by the glassy workspace
+ *  - everyone else: the floating orange/sky rings
+ */
+function renderCoraBackground(): void
+{
+    if (coraGlassyTheme()) {
+        // The scene is painted by body::before / body::after in the theme CSS.
+        return;
+    }
+    ?>
+    <div class="fixed inset-0 z-[-2] h-screen w-screen bg-gradient-to-br from-orange-50/70 via-white to-sky-50/30 pointer-events-none overflow-hidden">
+        <div class="absolute -top-20 -left-20 w-96 h-96 rounded-full border-[35px] border-orange-500/15 pointer-events-none animate-float-1"></div>
+        <div class="absolute top-1/3 -right-24 w-[450px] h-[450px] rounded-full border-[40px] border-orange-400/12 pointer-events-none animate-float-2"></div>
+        <div class="absolute -bottom-32 left-1/4 w-80 h-80 rounded-full border-[30px] border-sky-400/10 pointer-events-none animate-float-1"></div>
+    </div>
+    <?php
+}
+
+==============================================================================
+FILE: tests/phone_test.php
+86 lines - Automated tests for the phone rules
+==============================================================================
+
+<?php
+/**
+ * Uganda phone-number validation tests.
+ *
+ * Run: php tests/phone_test.php
+ */
+
+require_once __DIR__ . '/../includes/phone.php';
+require_once __DIR__ . '/../includes/messaging.php';
+
+$passed = 0;
+$failed = 0;
+
+function check(string $label, bool $ok): void
+{
+    global $passed, $failed;
+    if ($ok) {
+        $passed++;
+        echo "PASS: {$label}\n";
+    } else {
+        $failed++;
+        echo "FAIL: {$label}\n";
+    }
+}
+
+/* ---------- accepted forms, all normalising to +2567XXXXXXXX ---------- */
+
+$valid = [
+    '0772123456'        => '+256772123456',
+    '0772 123 456'      => '+256772123456',
+    '0772-123-456'      => '+256772123456',
+    '(0772) 123456'     => '+256772123456',
+    '+256772123456'     => '+256772123456',
+    '+256 772 123 456'  => '+256772123456',
+    '256772123456'      => '+256772123456',
+    '00256772123456'    => '+256772123456',
+    '772123456'         => '+256772123456',
+    '+256 700 000 000'  => '+256700000000',
+    '0700000000'        => '+256700000000',
+    '0791234567'        => '+256791234567',
+];
+
+foreach ($valid as $input => $expected) {
+    $got = normalizeUgandaPhoneStrict((string)$input);
+    check("accepts '{$input}' -> {$expected}", $got === $expected);
+}
+
+/* ---------- rejected forms ---------- */
+
+$invalid = [
+    'too short (9 digits local with leading 0)' => '077212345',
+    'too long (11 digits local)'                => '07721234567',
+    'one digit too many after country code'     => '2567721234567',
+    'landline / wrong mobile prefix'            => '0414123456',
+    'starts 08 (not a Ugandan mobile range)'    => '0872123456',
+    'letters mixed in'                          => '0772ABC456',
+    'contains an email-ish @'                   => '0772@123456',
+    'foreign number (UK mobile)'                => '+447700900123',
+    'empty string'                              => '',
+    'only separators'                           => '   - () ',
+    'country code alone'                        => '+256',
+    '19 digits (over the E.164 ceiling)'        => '2567721234567890123',
+    'huge paste of digits'                      => str_repeat('7', 40),
+];
+
+foreach ($invalid as $label => $input) {
+    $got = normalizeUgandaPhoneStrict($input);
+    check("rejects {$label}", $got === null);
+}
+
+/* ---------- helper behaviour ---------- */
+
+check('isUgandaPhone agrees with the normaliser', isUgandaPhone('0772123456') && !isUgandaPhone('12345'));
+check('ugandaPhoneError returns null for valid input', ugandaPhoneError('+256772123456') === null);
+check('ugandaPhoneError returns the hint for invalid input', ugandaPhoneError('12345') === UGANDA_PHONE_HINT);
+check('E.164 ceiling is 15 digits', UGANDA_PHONE_MAX_DIGITS === 15);
+check('field allows 19 characters', UGANDA_PHONE_MAX_CHARS === 19);
+check('normalising is idempotent', normalizeUgandaPhoneStrict(normalizeUgandaPhoneStrict('0772123456')) === '+256772123456');
+
+/* ---------- the legacy wrapper still routes through the same rules ---------- */
+
+check('messaging normaliser matches (valid)', normalizeUgandaPhone('0772 123 456') === '+256772123456');
+check('messaging normaliser matches (invalid)', normalizeUgandaPhone('0772ABC') === null);
+
+echo "\nPhone tests: Passed: {$passed}, Failed: {$failed}\n";
+exit($failed === 0 ? 0 : 1);

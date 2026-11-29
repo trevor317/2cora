@@ -1,0 +1,22 @@
+# CORA project root — deny web access to application internals.
+# Public pages live in /public/; everything else is code, data or tooling.
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Code, configuration, tests and dependencies.
+    RewriteRule ^(config|includes|models|controllers|tests|scripts|vendor|storage)(/|$) - [F,L,NC]
+
+    # SQL dumps and installers.
+    RewriteRule \.sql$ - [F,L,NC]
+    RewriteRule ^(setup_admin|setup_database)\.php$ - [F,L,NC]
+
+    # Never serve dotfiles (editor/backup/temp leftovers).
+    RewriteRule (^|/)\. - [F,L]
+</IfModule>
+
+<IfModule !mod_rewrite.c>
+    # Fallback when mod_rewrite is unavailable.
+    <FilesMatch "\.(sql|phar)$">
+        Require all denied
+    </FilesMatch>
+</IfModule>
