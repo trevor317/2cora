@@ -159,6 +159,12 @@ function coraIconPaths(): array
             <path d="m14.4 5.4 3.2 3.2-3.2 3.2"/>
             <path d="M19.8 15.4H6.4"/>
             <path d="m9.6 12.2-3.2 3.2 3.2 3.2"/>',
+        // A screen on a stand: "run the presentation".
+        'presentation' => '
+            <rect x="3.4" y="4.3" width="17.2" height="11.4" rx="2"/>
+            <path d="M12 15.7v3.4"/>
+            <path d="M8.4 20.1h7.2"/>
+            <path d="m10.6 8.2 3.4 1.9-3.4 1.9Z"/>',
         'plus' => '
             <path d="M12 5.2v13.6"/>
             <path d="M5.2 12h13.6"/>',

@@ -899,6 +899,130 @@ function coraSidebarCss(): string
             cursor: pointer;
         }
         .cora-btn-primary:disabled { opacity: 0.7; cursor: default; }
+        /* ---------- presentation deck ----------
+           One slide visible at a time, letterboxed inside a 16:9 stage so a
+           1920x1080 export is never stretched. Dark stage on purpose: the deck
+           is projected or shown on a shared screen. */
+        .cora-deck { outline: none; }
+        .cora-deck-stage {
+            position: relative;
+            display: grid;
+            place-items: center;
+            aspect-ratio: 16 / 9;
+            max-height: calc(100vh - 260px);
+            margin: 0 auto;
+            border-radius: 20px;
+            overflow: hidden;
+            background: #0D1B14;
+            box-shadow: 0 18px 48px -24px rgba(13, 38, 23, 0.55), 0 2px 6px rgba(13, 38, 23, 0.12);
+        }
+        .cora-deck-slide {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            opacity: 0;
+            transition: opacity .22s ease;
+            pointer-events: none;
+        }
+        .cora-deck-slide.is-active { opacity: 1; }
+
+        /* invisible click halves, the way a slide remote behaves */
+        .cora-deck-zone {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            width: 18%;
+            border: 0;
+            background: transparent;
+            cursor: pointer;
+            z-index: 2;
+        }
+        .cora-deck-zone.is-prev { left: 0; }
+        .cora-deck-zone.is-next { right: 0; }
+
+        .cora-deck-bar {
+            position: absolute;
+            left: 50%;
+            bottom: 14px;
+            transform: translateX(-50%);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 8px;
+            border-radius: 999px;
+            background: rgba(13, 27, 20, 0.72);
+            border: 1px solid rgba(241, 248, 243, 0.16);
+            color: #F1F8F3;
+            z-index: 3;
+            opacity: 0;
+            transition: opacity .18s ease;
+        }
+        .cora-deck:hover .cora-deck-bar,
+        .cora-deck-stage:focus-within .cora-deck-bar { opacity: 1; }
+        .cora-deck-btn {
+            width: 26px;
+            height: 26px;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            border: 0;
+            background: rgba(241, 248, 243, 0.12);
+            color: inherit;
+            font-size: 16px;
+            line-height: 1;
+            cursor: pointer;
+        }
+        .cora-deck-btn:hover { background: rgba(241, 248, 243, 0.24); }
+        .cora-deck-count { font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 0 4px; }
+
+        .cora-deck-progress {
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            height: 3px;
+            background: rgba(241, 248, 243, 0.10);
+            z-index: 3;
+        }
+        .cora-deck-progress span {
+            display: block;
+            height: 100%;
+            width: 0;
+            background: #A9D8BD;
+            transition: width .2s ease;
+        }
+
+        .cora-deck-hint {
+            margin-top: 10px;
+            text-align: center;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: var(--color-text-muted);
+        }
+        .cora-deck-hint kbd {
+            display: inline-block;
+            padding: 1px 5px;
+            border-radius: 5px;
+            border: 1px solid var(--color-border);
+            background: var(--color-surface);
+            font: inherit;
+            font-weight: 700;
+        }
+
+        /* full screen: the stage takes the whole viewport */
+        .cora-deck:fullscreen { background: #0D1B14; display: grid; place-items: center; }
+        .cora-deck:fullscreen .cora-deck-stage {
+            width: 100vw;
+            height: 100vh;
+            max-height: none;
+            aspect-ratio: auto;
+            border-radius: 0;
+            box-shadow: none;
+        }
+        .cora-deck:fullscreen .cora-deck-hint { display: none; }
+
         /* ---------- "message sent" receipt ---------- */
         .cora-sms-card {
             width: min(420px, 100%);

@@ -117,6 +117,14 @@ function renderCoraSidebar(string $activeRole = '', string $userName = '', strin
             ],
         ];
     }
+
+    // The deck is for showing the system to people, so every signed-in role gets it.
+    $groups[] = [
+        'label' => 'Present',
+        'links' => [
+            $link('presentation.php', 'Presentation', 'presentation', ['presentation.php']),
+        ],
+    ];
     ?>
     <?php renderSubscriptionBanner(); ?>
 

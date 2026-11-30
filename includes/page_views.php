@@ -56,6 +56,7 @@ function coraPageLabel(string $script): string
         'contact_account.php'  => 'Contact customer',
         'record_payment.php'   => 'Record payment',
         'payment_receipt.php'  => 'Payment receipt',
+        'presentation.php'     => 'Presentation',
     ];
 
     return $labels[$script] ?? ucfirst(str_replace(['_', '.php'], [' ', ''], $script));
