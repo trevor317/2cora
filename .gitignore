@@ -15,3 +15,7 @@ config/database.local.php
 # generated upload artefacts
 deploy/cora-infinityfree.zip
 deploy/_stage/
+
+# generated hosting dumps
+deploy/cora-hosting-*.sql
+deploy/cora-hosting-*.sql.gz

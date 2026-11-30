@@ -282,6 +282,46 @@ It is gitignored on purpose — recreate it on the new machine.
 
 ---
 
+## 4d. Importing into shared hosting (the foreign-key error)
+
+A phpMyAdmin export ends with `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`
+statements. Those are the usual place a shared-host import dies, and the message
+blames foreign keys even when the real cause is one of three things:
+
+| Error | Real cause | Fix |
+|---|---|---|
+| `1227` / `1449` | Triggers carry ``DEFINER=`root`@`localhost``, and the host has no root user | Strip DEFINER (the generated file does) |
+| `1452` | A log row points at a user/account that no longer exists | Clear the orphans first |
+| `1215` | Column collations differ between the child and parent tables | Create the database as `utf8mb4_general_ci` and import the generated file |
+
+**Build a hosting-safe dump:**
+
+```bash
+php scripts/make_hosting_dump.php
+```
+
+It writes three files into `deploy/`:
+
+- `cora-hosting-import.sql` — structure, data and triggers, **no foreign keys and
+  no DEFINER**. Import this into an empty database.
+- `cora-hosting-import.sql.gz` — the same, 170 KB instead of 985 KB, for hosts
+  that cap upload size.
+- `cora-hosting-constraints.sql` — the 27 foreign keys as a separate, optional
+  step. It drops the append-only trigger, deletes orphaned log rows, adds the
+  constraints and puts the trigger back.
+
+**You do not need the third file.** CORA never relies on a cascade: companies are
+deactivated rather than deleted, and accounts and customers are never removed. The
+database is fully usable without foreign keys — they are a safety net, not a
+dependency.
+
+Verified end to end on a database created with a *different* default collation
+(`utf8mb4_unicode_ci`) than the source: 14 tables, 265 customers, 1,183 log rows
+imported, both triggers present, and afterwards 27 constraints applied with both
+triggers still in place.
+
+---
+
 ## 5. Backups and scheduled jobs
 
 Two things run on a timer in production.
