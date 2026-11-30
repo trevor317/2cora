@@ -19,3 +19,6 @@ deploy/_stage/
 # generated hosting dumps
 deploy/cora-hosting-*.sql
 deploy/cora-hosting-*.sql.gz
+
+# per-host credential file
+deploy/database.local.php

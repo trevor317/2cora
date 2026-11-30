@@ -322,6 +322,48 @@ triggers still in place.
 
 ---
 
+## 4e. "Access denied" / connection refused on a Hostinger-style host
+
+On shared hosting PHP and MySQL are **the same machine**, so the application must
+connect to `localhost`. The `srv….hstgr.io` hostname is the *external* address: it
+only works from your own PC, and only after your IP is whitelisted.
+
+That is the whole trap. Three symptoms, three causes:
+
+| Message | What it means | Fix |
+|---|---|---|
+| `1045 Access denied for user 'u…'@'<your IP>'` | The user may not connect from your IP, or the password differs | Server: use `localhost`. Remote tools: hPanel → Databases → **Remote MySQL** → add your public IP |
+| `2002/2003 Connection refused` | Port 3306 is closed to you | Same as above — remote access is off until the IP is whitelisted |
+| `1049 Unknown database` | The name is wrong | Copy it exactly from hPanel, including the `u…` prefix |
+
+**On the server**, `config/database.local.php` should look like the file in
+`deploy/database.local.php`:
+
+```php
+return [
+    'host'     => 'localhost',      // not srv1017.hstgr.io
+    'port'     => '3306',
+    'database' => 'u…_cora',
+    'username' => 'u…_cora',
+    'password' => '…',
+];
+```
+
+**Verify the whole chain** once the files are up:
+
+```bash
+php scripts/doctor.php
+```
+
+It reports the PHP version and required extensions, whether the configuration
+file exists, whether the connection opens, whether the 14 tables are there,
+whether any account exists, whether `CUSTOMER` has the `First_Name` column
+(an out-of-date database is the classic "it worked on my PC"), and how many
+slides and covers shipped. It prints the host, database and user but never the
+password, and exits non-zero if anything is broken.
+
+---
+
 ## 5. Backups and scheduled jobs
 
 Two things run on a timer in production.
